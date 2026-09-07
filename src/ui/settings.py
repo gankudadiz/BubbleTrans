@@ -245,6 +245,15 @@ class SettingsDialog(QDialog):
         
         self._refresh_profile_list()  # 填充档案列表
         
+        # ===== API 协议选择下拉框 =====
+        self.protocol_combo = QComboBox()
+        self.protocol_combo.addItems(["OpenAI Compatible", "Anthropic Compatible"])
+        current_proto = getattr(llm_engine, 'protocol', 'openai')
+        if current_proto == "anthropic":
+            self.protocol_combo.setCurrentText("Anthropic Compatible")
+        else:
+            self.protocol_combo.setCurrentText("OpenAI Compatible")
+
         # ===== API密钥输入框 =====
         self.api_key_edit = QLineEdit(llm_engine.api_key)
         self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
@@ -252,7 +261,7 @@ class SettingsDialog(QDialog):
         
         # ===== Base URL输入框 =====
         self.base_url_edit = QLineEdit(llm_engine.base_url)
-        self.base_url_edit.setPlaceholderText("https://openrouter.ai/api/v1")
+        self.base_url_edit.setPlaceholderText("https://api.openai.com/v1")
         
         # ===== 模型选择下拉框 =====
         self.model_combo = QComboBox()
@@ -273,12 +282,19 @@ class SettingsDialog(QDialog):
         self.vision_check.setChecked(True)   # 始终勾选
         self.vision_check.setEnabled(False)  # 禁用，不可取消
         self.vision_check.setToolTip("v2.0 纯多模态架构，Vision 始终启用")
+
+        # ===== 深度思考控制复选框 =====
+        self.disable_thinking_check = QCheckBox("关闭深度思考 / 思维链 (Disable Reasoning / Thinking)")
+        self.disable_thinking_check.setChecked(getattr(llm_engine, 'disable_thinking', True))
+        self.disable_thinking_check.setToolTip("针对支持思维链的模型（如 Claude 3.7、DeepSeek-R1、MiMo 等），关闭内部思考以大幅提高响应速度")
         
         # ===== 添加到表单 =====
+        form.addRow("API Protocol:", self.protocol_combo)
         form.addRow("API Key:", self.api_key_edit)
         form.addRow("Base URL:", self.base_url_edit)
         form.addRow("Model Name:", self.model_combo)
-        form.addRow("", self.vision_check)  # 空标签，复选框单独一行
+        form.addRow("", self.vision_check)
+        form.addRow("", self.disable_thinking_check)
         
         # ===== 目标语言下拉框 =====
         self.lang_combo = QComboBox()
@@ -349,9 +365,15 @@ class SettingsDialog(QDialog):
             return
         profiles = llm_engine.get_profiles()
         profile = profiles.get(name, {})
+        proto = profile.get("protocol", "openai")
+        if proto == "anthropic":
+            self.protocol_combo.setCurrentText("Anthropic Compatible")
+        else:
+            self.protocol_combo.setCurrentText("OpenAI Compatible")
         self.api_key_edit.setText(profile.get("api_key", ""))
         self.base_url_edit.setText(profile.get("base_url", ""))
         self.model_combo.setCurrentText(profile.get("model", ""))
+        self.disable_thinking_check.setChecked(profile.get("disable_thinking", True))
     
     def _new_profile(self):
         """新建配置档案"""
@@ -359,12 +381,15 @@ class SettingsDialog(QDialog):
         if not ok or not name.strip():
             return
         name = name.strip()
+        proto = "anthropic" if self.protocol_combo.currentText() == "Anthropic Compatible" else "openai"
         # 保存当前输入的配置为新档案
         llm_engine.save_profile(
             name,
             self.api_key_edit.text().strip(),
             self.base_url_edit.text().strip(),
-            self.model_combo.currentText().strip()
+            self.model_combo.currentText().strip(),
+            disable_thinking=self.disable_thinking_check.isChecked(),
+            protocol=proto
         )
         # 切换到新档案
         llm_engine.switch_profile(name)
@@ -393,7 +418,7 @@ class SettingsDialog(QDialog):
         调用LLM引擎的测试功能，验证API配置是否正确
         
         测试流程：
-        1. 获取输入的API参数
+        1. 获取输入的API参数与协议
         2. 禁用测试按钮，防止重复点击
         3. 调用llm_engine.test_connection()
         4. 成功：保存模型到历史记录，显示成功消息
@@ -403,6 +428,8 @@ class SettingsDialog(QDialog):
         api_key = self.api_key_edit.text().strip()
         base_url = self.base_url_edit.text().strip()
         model = self.model_combo.currentText().strip()
+        disable_thinking = self.disable_thinking_check.isChecked()
+        proto = "anthropic" if self.protocol_combo.currentText() == "Anthropic Compatible" else "openai"
         
         # 验证输入
         if not api_key:
@@ -417,7 +444,11 @@ class SettingsDialog(QDialog):
         QApplication.processEvents()
         
         # 执行测试
-        success, message = llm_engine.test_connection(api_key, base_url, model)
+        success, message = llm_engine.test_connection(
+            api_key, base_url, model,
+            disable_thinking=disable_thinking,
+            protocol=proto
+        )
         
         # 恢复按钮状态
         self.test_btn.setEnabled(True)
@@ -449,14 +480,24 @@ class SettingsDialog(QDialog):
         profile_name = self.profile_combo.currentText().strip()
         base_url = self.base_url_edit.text().strip()
         model = self.model_combo.currentText().strip()
+        disable_thinking = self.disable_thinking_check.isChecked()
+        proto = "anthropic" if self.protocol_combo.currentText() == "Anthropic Compatible" else "openai"
         
         # 配置LLM引擎
-        llm_engine.configure(api_key=api_key, base_url=base_url, model=model)
+        llm_engine.configure(
+            api_key=api_key, base_url=base_url, model=model,
+            disable_thinking=disable_thinking,
+            protocol=proto
+        )
         llm_engine.target_lang = self.lang_combo.currentText().strip()
         llm_engine.use_vision = True
         
         # 保存到当前档案
-        llm_engine.save_profile(profile_name, api_key, base_url, model)
+        llm_engine.save_profile(
+            profile_name, api_key, base_url, model,
+            disable_thinking=disable_thinking,
+            protocol=proto
+        )
         # 如果切换了档案，同步激活
         if profile_name != llm_engine.active_profile:
             llm_engine.switch_profile(profile_name)
@@ -464,6 +505,7 @@ class SettingsDialog(QDialog):
         save_config({
             "target_lang": llm_engine.target_lang,
             "use_vision": True,
+            "disable_thinking": disable_thinking,
             "prefetch_enabled": self.prefetch_check.isChecked(),
             "prefetch_count": int(self.prefetch_count_combo.currentText()),
             "prefetch_concurrent": int(self.prefetch_concurrent_combo.currentText()),
