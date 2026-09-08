@@ -48,6 +48,7 @@ from PyQt6.QtWidgets import (
     QMenu,             # 弹出菜单
     QProgressBar,      # 进度条
     QSpinBox,          # 数字调节框（批量翻译范围选择）
+    QSizePolicy,       # 大小策略（按钮自适应填充）
 )
 
 from PyQt6.QtGui import (
@@ -395,14 +396,47 @@ class MainWindow(QMainWindow):
         # --- 按钮行（两行：主操作 + 辅助信息）---
         # 第一行：主操作按钮，有充足空间不截断
         tool_row1 = QHBoxLayout()
-        tool_row1.setSpacing(6)
+        tool_row1.setSpacing(5)
         self.translate_page_btn = QPushButton("翻译当前页")
         self.translate_page_btn.clicked.connect(self.translate_current_page)
+        self.translate_page_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         tool_row1.addWidget(self.translate_page_btn)
         # 预翻译下拉按钮
         self.prefetch_btn = QToolButton()
-        self.prefetch_btn.setText("预翻译")  # QToolButton 原生下拉箭头自动显示
+        self.prefetch_btn.setText("预翻译")
         self.prefetch_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.prefetch_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.prefetch_btn.setStyleSheet("""
+            QToolButton {
+                margin: 0px;
+                height: 36px;
+                padding: 0 16px 0 8px;
+                border: 1px solid #555555;
+                border-radius: 4px;
+                background: #333333;
+                color: #eeeeee;
+                font-size: 13px;
+            }
+            QToolButton:hover {
+                background: #3d3d3d;
+                border: 1px solid #00bfa5;
+            }
+            QToolButton:pressed {
+                background: #2a2a2a;
+            }
+            QToolButton:disabled {
+                color: #666666;
+                border: 1px solid #444444;
+                background: #282828;
+            }
+            QToolButton::menu-indicator {
+                subcontrol-position: right center;
+                subcontrol-origin: padding;
+                right: 4px;
+                width: 8px;
+                height: 8px;
+            }
+        """)
         prefetch_menu = QMenu(self)
         for n in (1, 3, 5):
             action = prefetch_menu.addAction(f"下 {n} 页")
@@ -413,7 +447,35 @@ class MainWindow(QMainWindow):
         batch_action.triggered.connect(self._show_batch_dialog)
         self.prefetch_btn.setMenu(prefetch_menu)
         tool_row1.addWidget(self.prefetch_btn)
-        tool_row1.addStretch()
+        # 批量翻译独立按钮
+        self.batch_btn = QPushButton("批量翻译")
+        self.batch_btn.clicked.connect(self._show_batch_dialog)
+        self.batch_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.batch_btn.setStyleSheet("""
+            QPushButton {
+                margin: 0px;
+                height: 36px;
+                padding: 0 6px;
+                border: 1px solid #555555;
+                border-radius: 4px;
+                background: #333333;
+                color: #eeeeee;
+                font-size: 13px;
+            }
+            QPushButton:hover {
+                background: #3d3d3d;
+                border: 1px solid #00bfa5;
+            }
+            QPushButton:pressed {
+                background: #2a2a2a;
+            }
+            QPushButton:disabled {
+                color: #666666;
+                border: 1px solid #444444;
+                background: #282828;
+            }
+        """)
+        tool_row1.addWidget(self.batch_btn)
         right_layout.addLayout(tool_row1)
         # 第二行：次要操作 + 语言信息
         tool_row2 = QHBoxLayout()
@@ -422,7 +484,25 @@ class MainWindow(QMainWindow):
         self.clear_cache_btn = QToolButton()
         self.clear_cache_btn.setText("清除缓存")
         self.clear_cache_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.clear_cache_btn.setStyleSheet("QToolButton { color: #888; font-size: 11px; padding: 2px 8px; }")
+        self.clear_cache_btn.setStyleSheet("""
+            QToolButton {
+                color: #888;
+                font-size: 11px;
+                padding: 2px 14px 2px 2px;
+                border: none;
+                background: transparent;
+            }
+            QToolButton:hover {
+                color: #ccc;
+            }
+            QToolButton::menu-indicator {
+                subcontrol-position: right center;
+                subcontrol-origin: padding;
+                right: 2px;
+                width: 7px;
+                height: 7px;
+            }
+        """)
         clear_menu = QMenu(self)
         clear_current_action = clear_menu.addAction("清除当前页缓存")
         clear_current_action.triggered.connect(self._clear_current_page_cache)
@@ -843,6 +923,10 @@ class MainWindow(QMainWindow):
         """刷新画布上的页码指示器和按钮可用状态"""
         count = self.file_browser.files_count()
         if count == 0:
+            if hasattr(self, 'prefetch_btn'):
+                self.prefetch_btn.setEnabled(False)
+            if hasattr(self, 'batch_btn'):
+                self.batch_btn.setEnabled(False)
             return
         current = self.file_browser.current_file_index
         if current >= 0:
@@ -852,6 +936,8 @@ class MainWindow(QMainWindow):
             self.canvas._btn_next.setEnabled(current < count - 1)
         if hasattr(self, 'prefetch_btn'):
             self.prefetch_btn.setEnabled(count > 1 and current < count - 1)
+        if hasattr(self, 'batch_btn'):
+            self.batch_btn.setEnabled(count > 0 and not self.batch_progress_frame.isVisible())
 
     # ===================== 设置对话框 =====================
 
@@ -1007,10 +1093,18 @@ class MainWindow(QMainWindow):
 
     def _show_batch_dialog(self):
         """弹出批量翻译范围选择对话框"""
+        if self.batch_progress_frame.isVisible():
+            self.status_bar.showMessage("批量翻译正在进行中", 3000)
+            return
+
         total = len(self.file_browser.get_file_paths())
         if total == 0:
             self.status_bar.showMessage("请先打开图片文件夹或压缩包", 3000)
             return
+
+        current_idx = self.file_browser.current_file_index
+        default_start = current_idx + 1 if current_idx >= 0 else 1
+        default_start = max(1, min(default_start, total))
 
         dlg = QDialog(self)
         dlg.setWindowTitle("批量翻译")
@@ -1020,7 +1114,7 @@ class MainWindow(QMainWindow):
         range_layout.addWidget(QLabel("范围: 第"))
         start_spin = QSpinBox()
         start_spin.setRange(1, total)
-        start_spin.setValue(1)
+        start_spin.setValue(default_start)
         range_layout.addWidget(start_spin)
         range_layout.addWidget(QLabel("页 ~ 第"))
         end_spin = QSpinBox()
@@ -1050,6 +1144,7 @@ class MainWindow(QMainWindow):
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel | QDialogButtonBox.StandardButton.Ok)
         buttons.button(QDialogButtonBox.StandardButton.Ok).setText("开始翻译")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
         buttons.accepted.connect(dlg.accept)
         buttons.rejected.connect(dlg.reject)
         layout.addWidget(buttons)
@@ -1120,6 +1215,8 @@ class MainWindow(QMainWindow):
         self.batch_progress_bar.setMaximum(100)
         self.batch_progress_label.setText("准备中…")
         self.batch_progress_frame.show()
+        if hasattr(self, 'batch_btn'):
+            self.batch_btn.setEnabled(False)
 
     def _on_batch_progress(self, completed, total):
         """批量翻译进度更新回调"""
@@ -1131,6 +1228,8 @@ class MainWindow(QMainWindow):
     def _on_batch_finished(self, success, failed):
         """批量翻译完成回调"""
         self.batch_progress_frame.hide()
+        if hasattr(self, 'batch_btn'):
+            self.batch_btn.setEnabled(True)
         if failed:
             self.status_bar.showMessage(f"批量翻译完成：{success} 成功，{failed} 失败", 5000)
         else:
@@ -1149,6 +1248,8 @@ class MainWindow(QMainWindow):
         """取消批量翻译"""
         self.batch_manager.cancel()
         self.batch_progress_frame.hide()
+        if hasattr(self, 'batch_btn'):
+            self.batch_btn.setEnabled(True)
 
     def translate_current_page(self):
         """F5 翻译当前页"""
