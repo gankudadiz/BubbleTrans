@@ -232,11 +232,6 @@ class FileBrowser(QWidget):
         if self._source_path and self.current_file_index >= 0:
             save_last_position(self._source_path, self.current_file_index)
 
-        # 仅当来源不同时才清理上一个解压目录
-        # 同一压缩包再次打开时跳过清理，让 archive 模块走缓存复用
-        if path != self._source_path:
-            self._cleanup_archive_temp()
-
         self._source_path = path
         if is_archive:
             archive_name = os.path.basename(path)
@@ -246,6 +241,8 @@ class FileBrowser(QWidget):
                 self._archive_temp_dir = temp_dir
                 self._current_folder = temp_dir
                 _logger.info(f"_load_source: 解压完成 {archive_name}")
+                # 解压完成后收敛缓存配额（保留最近 3 本，淘汰超出部分与孤儿缓存）
+                archive.prune_archive_caches(active_source_path=path)
             except Exception as e:
                 _logger.error(f"_load_source: 解压失败 {archive_name}: {e}")
                 QMessageBox.critical(self, "解压失败", f"无法打开压缩包: {e}")
@@ -253,6 +250,9 @@ class FileBrowser(QWidget):
         else:
             _logger.info(f"_load_source: 打开目录 {path}")
             self._current_folder = path
+            self._archive_temp_dir = ""
+            # 打开普通目录时，也对压缩包缓存进行一次收敛维护
+            archive.prune_archive_caches(active_source_path=None)
 
         # 先通知外部清理缓存（避免旧缓存污染新来源）
         self.source_changed.emit(self._source_path)
@@ -357,11 +357,8 @@ class FileBrowser(QWidget):
     # ===================== 内部：清理 =====================
 
     def _cleanup_archive_temp(self):
-        """清理上一个压缩包的解压缓存目录（切换来源时调用，shutdown 不调用）"""
-        if self._archive_temp_dir and os.path.exists(self._archive_temp_dir):
-            _logger.info(f"_cleanup_archive_temp: 清理缓存目录 {self._archive_temp_dir}")
-            try:
-                shutil.rmtree(self._archive_temp_dir, ignore_errors=True)
-            except Exception as e:
-                _logger.warning(f"_cleanup_archive_temp: 清理失败 {e}")
-            self._archive_temp_dir = ""
+        """清理过期的解压缓存目录（委托给 LRU 配额与孤儿清理机制）"""
+        try:
+            archive.prune_archive_caches(active_source_path=self._source_path)
+        except Exception as e:
+            _logger.warning(f"_cleanup_archive_temp 收敛缓存异常: {e}")

@@ -36,8 +36,11 @@ from PyQt6.QtWidgets import (
     QInputDialog,      # 输入对话框（新建档案命名）
     QApplication,      # 应用程序对象
     QTextEdit,         # 多行文本编辑框
-    QComboBox          # 下拉选择框
+    QComboBox,         # 下拉选择框
+    QGroupBox          # 分组框
 )
+from PyQt6.QtGui import QDesktopServices
+from PyQt6.QtCore import QUrl
 
 # ============================================================================
 # 项目内部模块导入
@@ -333,6 +336,34 @@ class SettingsDialog(QDialog):
         self.test_btn = QPushButton("Test Connection")
         self.test_btn.clicked.connect(self.test_connection)
         layout.addWidget(self.test_btn)
+
+        # ===== 存储与缓存 (v3.2.0) =====
+        storage_group = QGroupBox("存储与缓存 / Storage & Cache")
+        storage_layout = QVBoxLayout(storage_group)
+
+        storage_form = QFormLayout()
+        self.lbl_archive_cache = QLabel("计算中...")
+        self.lbl_translation_cache = QLabel("计算中...")
+        storage_form.addRow("压缩包图片缓存:", self.lbl_archive_cache)
+        storage_form.addRow("翻译数据记录:", self.lbl_translation_cache)
+        storage_layout.addLayout(storage_form)
+
+        btn_storage_row = QHBoxLayout()
+        self.btn_clear_archive_cache = QPushButton("清空图片缓存")
+        self.btn_clear_archive_cache.setToolTip("仅清理已解压的图片，不影响原漫画和翻译记录")
+        self.btn_clear_archive_cache.clicked.connect(self._on_clear_archive_cache)
+        btn_storage_row.addWidget(self.btn_clear_archive_cache)
+
+        self.btn_open_cache_folder = QPushButton("打开缓存文件夹")
+        self.btn_open_cache_folder.setToolTip("在系统文件管理器中打开本地 cache/ 目录")
+        self.btn_open_cache_folder.clicked.connect(self._on_open_cache_folder)
+        btn_storage_row.addWidget(self.btn_open_cache_folder)
+
+        storage_layout.addLayout(btn_storage_row)
+        layout.addWidget(storage_group)
+
+        # 初始加载存储统计信息
+        self._refresh_storage_stats()
         
         # ===== 确定/取消按钮 =====
         buttons = QDialogButtonBox(
@@ -344,6 +375,54 @@ class SettingsDialog(QDialog):
     
     # ===================== 功能方法 =====================
     
+    def showEvent(self, event):
+        """窗口显示时刷新最新存储容量统计"""
+        super().showEvent(event)
+        self._refresh_storage_stats()
+
+    def _refresh_storage_stats(self):
+        """刷新存储与缓存容量信息"""
+        try:
+            from utils import archive
+            stats = archive.get_storage_stats()
+            arc_text = f"{stats['archive_human']}（共 {stats['archive_count']} 本漫画）"
+            trans_text = f"{stats['translation_count']} 条记录（{stats['translation_human']}）"
+            self.lbl_archive_cache.setText(arc_text)
+            self.lbl_translation_cache.setText(trans_text)
+        except Exception as e:
+            self.lbl_archive_cache.setText("读取失败")
+            self.lbl_translation_cache.setText("读取失败")
+
+    def _on_clear_archive_cache(self):
+        """清空压缩包图片缓存"""
+        reply = QMessageBox.question(
+            self,
+            "确认清理",
+            "确定要清空压缩包图片缓存吗？\n\n"
+            "• 当前正在阅读的漫画图片会自动保留，不受影响\n"
+            "• 原漫画压缩包完好无损\n"
+            "• 已有的翻译文本数据库会完整保留",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            from utils import archive
+            active_source = None
+            if self.parent() and hasattr(self.parent(), "file_browser"):
+                active_source = self.parent().file_browser.current_source_path
+            freed = archive.clear_all_archive_cache(keep_active_path=active_source)
+            self._refresh_storage_stats()
+            QMessageBox.information(
+                self, "清理完成",
+                f"已成功释放 {archive.format_bytes(freed)} 磁盘空间。"
+            )
+
+    def _on_open_cache_folder(self):
+        """在系统文件管理器中打开本地 cache/ 目录"""
+        from utils.paths import get_project_cache_dir
+        cache_dir = get_project_cache_dir()
+        QDesktopServices.openUrl(QUrl.fromLocalFile(cache_dir))
+
     def _refresh_profile_list(self):
         """刷新档案下拉列表"""
         self.profile_combo.blockSignals(True)

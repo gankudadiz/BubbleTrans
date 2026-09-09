@@ -28,7 +28,7 @@ import time           # 恢复 ZIP 内部时间戳
 import zipfile        # ZIP 压缩包读写（标准库）
 
 import logging        # 日志
-from utils.paths import get_project_cache_dir  # 项目缓存目录（替代系统 Temp）
+from utils.paths import get_app_root, get_project_cache_dir  # 项目根与缓存目录
 
 _logger = logging.getLogger("BubbleTrans")
 
@@ -144,6 +144,10 @@ def extract_to_temp(archive_path: str) -> tuple:
         ])
         if existing:
             _logger.info(f"缓存目录复用，跳过解压: {os.path.basename(archive_path)} ({len(existing)} 张)")
+            try:
+                os.utime(cache_dir, None)
+            except OSError:
+                pass
             return cache_dir, existing
 
     if ext in ('.cbz', '.zip'):
@@ -299,3 +303,240 @@ def _extract_rar(archive_path: str) -> tuple:
         raise ValueError(f"压缩包中未找到图片: {archive_name}")
 
     return cache_dir, image_files
+
+
+# ============================================================================
+# 缓存生命周期管理与容量统计 (v3.2.0)
+# ============================================================================
+
+DEFAULT_MAX_ARCHIVES = 3
+DEFAULT_MAX_CACHE_BYTES = 1500 * 1024 * 1024  # 1.5 GB
+
+
+def format_bytes(size_bytes: int) -> str:
+    """格式化字节数为可读字符串"""
+    if size_bytes < 1024:
+        return f"{size_bytes} B"
+    elif size_bytes < 1024 * 1024:
+        return f"{size_bytes / 1024:.1f} KB"
+    elif size_bytes < 1024 * 1024 * 1024:
+        return f"{size_bytes / (1024 * 1024):.1f} MB"
+    else:
+        return f"{size_bytes / (1024 * 1024 * 1024):.2f} GB"
+
+
+def get_dir_size(path: str) -> int:
+    """递归计算目录总大小（字节）"""
+    total = 0
+    if not os.path.isdir(path):
+        return 0
+    try:
+        for root, _, files in os.walk(path):
+            for f in files:
+                fp = os.path.join(root, f)
+                try:
+                    total += os.path.getsize(fp)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+def get_storage_stats() -> dict:
+    """
+    统计并返回当前解压图片缓存和翻译文本数据库的存储状态
+    """
+    cache_root = get_project_cache_dir()
+    arc_count = 0
+    arc_bytes = 0
+
+    if os.path.isdir(cache_root):
+        try:
+            for entry in os.scandir(cache_root):
+                if entry.is_dir() and entry.name.startswith(ARC_CACHE_PREFIX):
+                    arc_count += 1
+                    arc_bytes += get_dir_size(entry.path)
+        except OSError as e:
+            _logger.warning(f"统计缓存目录异常: {e}")
+
+    # 统计 SQLite 翻译数据库
+    app_root = get_app_root()
+    db_path = os.path.join(app_root, "translation_cache.db")
+    trans_count = 0
+    trans_bytes = 0
+
+    if os.path.exists(db_path):
+        try:
+            trans_bytes += os.path.getsize(db_path)
+            for ext in ("-wal", "-shm"):
+                aux = db_path + ext
+                if os.path.exists(aux):
+                    trans_bytes += os.path.getsize(aux)
+
+            import sqlite3
+            conn = sqlite3.connect(db_path, timeout=1.0)
+            cursor = conn.cursor()
+            cursor.execute("SELECT count(*) FROM translations")
+            row = cursor.fetchone()
+            if row:
+                trans_count = row[0]
+            conn.close()
+        except Exception as e:
+            _logger.debug(f"读取翻译缓存统计失败: {e}")
+
+    return {
+        "archive_count": arc_count,
+        "archive_bytes": arc_bytes,
+        "archive_human": format_bytes(arc_bytes),
+        "translation_count": trans_count,
+        "translation_bytes": trans_bytes,
+        "translation_human": format_bytes(trans_bytes),
+    }
+
+
+def prune_archive_caches(
+    active_source_path: str = None,
+    max_archives: int = DEFAULT_MAX_ARCHIVES,
+    max_total_bytes: int = DEFAULT_MAX_CACHE_BYTES
+) -> int:
+    """
+    综合执行解压缓存生命周期治理：【孤儿清理】 + 【LRU 配额淘汰】
+
+    参数:
+        active_source_path: 当前正在阅读的漫画路径（若存在则绝对保护，绝不删除）
+        max_archives: 最多保留的最近解压漫画本数（默认 3 本）
+        max_total_bytes: 允许占用的总字节数上限（默认 1.5 GB）
+
+    返回:
+        int: 释放的字节总数
+    """
+    cache_root = get_project_cache_dir()
+    if not os.path.isdir(cache_root):
+        return 0
+
+    # 1. 计算保护目录（当前活动漫画）
+    protected_dir = None
+    if active_source_path and is_archive(active_source_path):
+        protected_dir = os.path.normcase(os.path.abspath(get_archive_cache_dir(active_source_path)))
+
+    # 2. 读取白名单（近期阅读列表中且磁盘上原文件仍存在的压缩包）
+    from utils.config import load_config
+    cfg = load_config()
+    recent = cfg.get("recent_folders", [])
+    valid_arc_dirs = set()
+    if protected_dir:
+        valid_arc_dirs.add(protected_dir)
+
+    for p in recent:
+        if is_archive(p) and os.path.exists(p):
+            valid_arc_dirs.add(os.path.normcase(os.path.abspath(get_archive_cache_dir(p))))
+
+    # 3. 扫描 cache_root 下所有的 arc_* 目录
+    arc_dirs = []
+    try:
+        for entry in os.scandir(cache_root):
+            if entry.is_dir() and entry.name.startswith(ARC_CACHE_PREFIX):
+                arc_dirs.append(os.path.normcase(os.path.abspath(entry.path)))
+    except OSError as e:
+        _logger.warning(f"扫描缓存目录失败: {e}")
+        return 0
+
+    dirs_to_delete = set()
+    valid_entries = []  # [(path, mtime, size, is_protected)]
+
+    for d in arc_dirs:
+        is_protected = (protected_dir is not None and d == protected_dir)
+        if is_protected:
+            try:
+                mtime = os.path.getmtime(d)
+                size = get_dir_size(d)
+                valid_entries.append((d, mtime, size, True))
+            except OSError:
+                pass
+            continue
+
+        # 检查是否为孤儿（不在白名单中）
+        if d not in valid_arc_dirs:
+            dirs_to_delete.add(d)
+            continue
+
+        # 白名单内的有效目录
+        try:
+            mtime = os.path.getmtime(d)
+            size = get_dir_size(d)
+            valid_entries.append((d, mtime, size, False))
+        except OSError:
+            dirs_to_delete.add(d)
+
+    # 4. LRU 检查（按 mtime 倒序，最新的排前面）
+    valid_entries.sort(key=lambda x: x[1], reverse=True)
+
+    kept_count = 0
+    kept_bytes = 0
+    for path, mtime, size, is_prot in valid_entries:
+        if is_prot:
+            kept_count += 1
+            kept_bytes += size
+            continue
+
+        # 如果数量超标或总容量超标，淘汰该目录
+        if kept_count >= max_archives or (kept_bytes + size > max_total_bytes and kept_count >= 1):
+            dirs_to_delete.add(path)
+        else:
+            kept_count += 1
+            kept_bytes += size
+
+    # 5. 执行删除
+    released_bytes = 0
+    for d in dirs_to_delete:
+        if protected_dir and d == protected_dir:
+            continue
+        try:
+            d_size = get_dir_size(d)
+            shutil.rmtree(d, ignore_errors=True)
+            released_bytes += d_size
+            _logger.info(f"prune_archive_caches: 已清理缓存目录 {os.path.basename(d)} ({format_bytes(d_size)})")
+        except Exception as e:
+            _logger.warning(f"prune_archive_caches: 清理失败 {d}: {e}")
+
+    if released_bytes > 0:
+        _logger.info(f"prune_archive_caches: 共释放 {format_bytes(released_bytes)}")
+
+    return released_bytes
+
+
+def clear_all_archive_cache(keep_active_path: str = None) -> int:
+    """
+    清空全部压缩包图片缓存（支持保护当前活动漫画）
+
+    参数:
+        keep_active_path: 当前正在阅读的漫画路径（若存在则保护其解压目录）
+
+    返回:
+        int: 释放的字节总数
+    """
+    cache_root = get_project_cache_dir()
+    if not os.path.isdir(cache_root):
+        return 0
+
+    protected_dir = None
+    if keep_active_path and is_archive(keep_active_path):
+        protected_dir = os.path.normcase(os.path.abspath(get_archive_cache_dir(keep_active_path)))
+
+    released_bytes = 0
+    try:
+        for entry in os.scandir(cache_root):
+            if entry.is_dir() and entry.name.startswith(ARC_CACHE_PREFIX):
+                d = os.path.normcase(os.path.abspath(entry.path))
+                if protected_dir and d == protected_dir:
+                    continue
+                d_size = get_dir_size(d)
+                shutil.rmtree(d, ignore_errors=True)
+                released_bytes += d_size
+                _logger.info(f"clear_all_archive_cache: 已清理 {entry.name} ({format_bytes(d_size)})")
+    except OSError as e:
+        _logger.warning(f"clear_all_archive_cache 异常: {e}")
+
+    return released_bytes
+

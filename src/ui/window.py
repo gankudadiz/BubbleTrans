@@ -345,6 +345,9 @@ class MainWindow(QMainWindow):
 
         # 自动恢复上次打开的文件（延迟以确保窗口已初始化）
         QTimer.singleShot(100, self.file_browser.restore_last)
+
+        # 启动后延迟执行缓存自愈维护（孤儿回收与 LRU 配额控制）
+        QTimer.singleShot(1500, self._startup_cache_maintenance)
     
     def init_ui(self):
         """
@@ -678,6 +681,15 @@ class MainWindow(QMainWindow):
         path = self.file_browser.current_file_path()
         if path:
             self.load_image(path)
+
+    def _startup_cache_maintenance(self):
+        """启动阶段后台延迟维护缓存：孤儿回收与 LRU 配额收敛"""
+        try:
+            from utils import archive
+            active_source = self.file_browser.current_source_path
+            archive.prune_archive_caches(active_source_path=active_source)
+        except Exception as e:
+            _logger.debug(f"启动缓存维护异常: {e}")
     
     # ===================== 翻译进度辅助方法 =====================
     
