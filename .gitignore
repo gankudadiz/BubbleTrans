@@ -43,3 +43,6 @@ logs/
 
 # OpenCode session state
 .slim/deepwork/
+
+# 本地执行计划目录
+plans/
