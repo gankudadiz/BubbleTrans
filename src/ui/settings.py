@@ -144,6 +144,9 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Settings")
         self.resize(520, 420)
+        # 未落盘的草稿档案名（None 表示当前没有草稿）
+        # 草稿只存在于本对话框内存中：不写 config.json、不改动引擎激活档案
+        self._draft_profile_name = None
         self.init_ui()
     
     # ===================== 模型历史记录管理 =====================
@@ -423,25 +426,96 @@ class SettingsDialog(QDialog):
         cache_dir = get_project_cache_dir()
         QDesktopServices.openUrl(QUrl.fromLocalFile(cache_dir))
 
-    def _refresh_profile_list(self):
-        """刷新档案下拉列表"""
+    def _draft_item_text(self):
+        """草稿档案在下拉框中的哨兵文案"""
+        return f"{self._draft_profile_name}（未保存）"
+
+    def _is_draft_item(self, name):
+        """判断下拉框当前项是否为草稿哨兵项"""
+        return bool(self._draft_profile_name) and name == self._draft_item_text()
+
+    def _refresh_profile_list(self, select=None):
+        """刷新档案下拉列表
+
+        参数:
+            select: 需要选中的档案名；为 None 时选中当前激活档案
+        """
         self.profile_combo.blockSignals(True)
         self.profile_combo.clear()
         profiles = llm_engine.get_profiles()
         for name in sorted(profiles.keys()):
             self.profile_combo.addItem(name)
-        # 选中当前激活的档案
-        idx = self.profile_combo.findText(llm_engine.active_profile)
+        # 草稿档案（尚未落盘）作为末位哨兵项存在，便于用户看到当前正在新建什么
+        if self._draft_profile_name:
+            self.profile_combo.addItem(self._draft_item_text())
+        if select:
+            target = select
+        elif self._draft_profile_name:
+            target = self._draft_item_text()
+        else:
+            target = llm_engine.active_profile
+        idx = self.profile_combo.findText(target)
         if idx >= 0:
             self.profile_combo.setCurrentIndex(idx)
         self.profile_combo.blockSignals(False)
-        # 至少保留一个档案，最后一个不可删除
-        self.btn_del_profile.setEnabled(len(profiles) > 1)
-    
+        # 至少保留一个已落盘档案；草稿态下不允许删除
+        self.btn_del_profile.setEnabled(len(profiles) > 1 and not self._draft_profile_name)
+
+    def _clear_profile_form(self):
+        """清空档案表单，进入新建档案的空白状态
+
+        只清空「档案级」字段；目标语言、预翻译等属于全局设置，保持不变。
+        """
+        self.api_key_edit.setText("")
+        self.base_url_edit.setText("")
+        self.model_combo.setCurrentText("")
+        self.protocol_combo.setCurrentText("OpenAI Compatible")
+        self.disable_thinking_check.setChecked(True)
+
+    def _draft_has_input(self):
+        """草稿表单里是否已经填了内容"""
+        return bool(
+            self.api_key_edit.text().strip()
+            or self.base_url_edit.text().strip()
+            or self.model_combo.currentText().strip()
+        )
+
+    def _confirm_discard_draft(self):
+        """切换离开草稿前的确认；返回 True 表示允许丢弃草稿"""
+        if not self._draft_profile_name or not self._draft_has_input():
+            return True
+        reply = QMessageBox.question(
+            self, "放弃未保存的档案",
+            f"新档案「{self._draft_profile_name}」尚未保存，继续操作将丢弃已填写的内容。\n\n确定放弃吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return reply == QMessageBox.StandardButton.Yes
+
+    def _discard_draft(self):
+        """丢弃草稿档案并回填当前激活档案（草稿未落盘，故无磁盘操作）"""
+        if not self._draft_profile_name:
+            return
+        self._draft_profile_name = None
+        self._refresh_profile_list()
+        self._on_profile_changed(self.profile_combo.currentText())
+
     def _on_profile_changed(self, name):
         """切换档案时回填对应配置"""
         if not name:
             return
+        # 草稿档案尚未落盘，表单内容即为草稿本身，不做回填
+        if self._is_draft_item(name):
+            return
+        # 从草稿切换到已落盘档案：先确认是否放弃草稿
+        if self._draft_profile_name:
+            if not self._confirm_discard_draft():
+                self._refresh_profile_list(select=self._draft_item_text())
+                return
+            self._draft_profile_name = None
+            # 重建列表以移除草稿哨兵项，并选中用户刚选择的档案
+            self._refresh_profile_list(select=name)
+
         profiles = llm_engine.get_profiles()
         profile = profiles.get(name, {})
         proto = profile.get("protocol", "openai")
@@ -455,27 +529,36 @@ class SettingsDialog(QDialog):
         self.disable_thinking_check.setChecked(profile.get("disable_thinking", True))
     
     def _new_profile(self):
-        """新建配置档案"""
+        """新建配置档案：进入「空表单草稿态」
+
+        与旧实现的关键差异：
+        - 不再把当前表单内容复制成新档案（旧实现会在 config.json 里留下旧 Provider 的副本）
+        - 不写 config.json、不切换引擎激活档案；只有点「确定」才真正落盘
+        - 重名直接拦截，绝不覆盖已有档案
+        """
         name, ok = QInputDialog.getText(self, "新建档案", "档案名称:")
         if not ok or not name.strip():
             return
         name = name.strip()
-        proto = "anthropic" if self.protocol_combo.currentText() == "Anthropic Compatible" else "openai"
-        # 保存当前输入的配置为新档案
-        llm_engine.save_profile(
-            name,
-            self.api_key_edit.text().strip(),
-            self.base_url_edit.text().strip(),
-            self.model_combo.currentText().strip(),
-            disable_thinking=self.disable_thinking_check.isChecked(),
-            protocol=proto
-        )
-        # 切换到新档案
-        llm_engine.switch_profile(name)
-        self._refresh_profile_list()
+        if name in llm_engine.get_profiles():
+            QMessageBox.warning(
+                self, "档案已存在",
+                f"配置档案「{name}」已存在，不会覆盖它。\n\n"
+                "如需修改该档案，请直接在上方下拉框中选择；\n"
+                "换一个名称即可继续新建。",
+            )
+            return
+        # 已有草稿时，先确认是否放弃旧草稿
+        if self._draft_profile_name and not self._confirm_discard_draft():
+            return
+        self._draft_profile_name = name
+        self._clear_profile_form()
+        self._refresh_profile_list(select=self._draft_item_text())
     
     def _delete_profile(self):
-        """删除当前档案"""
+        """删除当前档案（草稿态下不可用）"""
+        if self._draft_profile_name:
+            return
         name = self.profile_combo.currentText()
         if not name:
             return
@@ -556,7 +639,19 @@ class SettingsDialog(QDialog):
             QMessageBox.warning(self, "Warning", "API Key is empty!")
             return
         
-        profile_name = self.profile_combo.currentText().strip()
+        # 目标档案：草稿态写入草稿名，否则更新下拉框选中的既有档案
+        is_draft = bool(self._draft_profile_name)
+        profile_name = (self._draft_profile_name or self.profile_combo.currentText()).strip()
+        # 防御：落盘前再查一次重名（草稿名与本就在其它地方新增的档案撞名）
+        if is_draft and profile_name in llm_engine.get_profiles():
+            reply = QMessageBox.question(
+                self, "档案已存在",
+                f"配置档案「{profile_name}」已存在，确定要覆盖它吗？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
         base_url = self.base_url_edit.text().strip()
         model = self.model_combo.currentText().strip()
         disable_thinking = self.disable_thinking_check.isChecked()
@@ -590,5 +685,16 @@ class SettingsDialog(QDialog):
             "prefetch_concurrent": int(self.prefetch_concurrent_combo.currentText()),
         })
         
+        # 保存成功后结束草稿态（草稿此刻已落盘为正式档案）
+        self._draft_profile_name = None
+
         # 关闭对话框
         self.accept()
+
+    def reject(self):
+        """取消 / 关闭窗口 / Esc：丢弃未落盘的草稿档案
+
+        草稿只存在于内存中，这里无需任何磁盘回滚。
+        """
+        self._draft_profile_name = None
+        super().reject()
