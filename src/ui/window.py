@@ -72,6 +72,7 @@ from PyQt6.QtCore import (
 # ============================================================================
 import os               # 文件路径操作
 import re               # 正则表达式
+import html             # HTML 转义（对照视图渲染）
 import shutil           # 文件操作（删除目录树）
 import zipfile          # ZIP 格式校验
 import time             # 耗时统计
@@ -102,6 +103,62 @@ from ui.batch import BatchTranslationManager
 # 批量翻译耗时提示参数
 BATCH_TIME_THRESHOLD = 15       # 超过此页数弹出耗时提示
 PAGE_AVG_TIME_SEC = 8           # 单页平均耗时（秒，含 API 往返）
+
+# ============================================================================
+# 右侧面板「对照」视图渲染（纯函数，便于单元验证）
+# ============================================================================
+# LLM 提示词已要求「原文和译文段落数量必须一一对应」，因此可按下标逐段配对：
+# 译文在上（正常字号）、原文以灰色小字紧随其后。
+# 段数不一致时降级为「先全译文、后全原文」并给出提示，
+# 绝不按索引硬配、绝不丢弃任何文本。
+# ============================================================================
+_ORIGIN_PARA_STYLE = "margin-left:10px; color:#8a8a8a; font-size:11px; margin-bottom:8px;"
+_TRANS_PARA_STYLE = "margin-bottom:2px;"
+_WARN_STYLE = "color:#c98a3a; font-size:11px;"
+
+
+def _split_paragraphs(text: str):
+    """按空行切分段落（与 llm._normalize_paragraphs 口径保持一致）"""
+    if not text:
+        return []
+    return [p.strip() for p in re.split(r"\n\s*\n", text.strip()) if p.strip()]
+
+
+def _paragraph_html(text: str, is_origin: bool) -> str:
+    """单段 HTML：段落内换行转 <br>，文本先转义再拼接，避免破坏富文本"""
+    body = "<br>".join(html.escape(line) for line in text.split("\n"))
+    style = _ORIGIN_PARA_STYLE if is_origin else _TRANS_PARA_STYLE
+    return f'<div style="{style}">{body}</div>'
+
+
+def build_bilingual_html(origin_text: str, translated_text: str) -> str:
+    """把原文与译文渲染为「对照」视图 HTML"""
+    origin_paras = _split_paragraphs(origin_text)
+    trans_paras = _split_paragraphs(translated_text)
+
+    if not origin_paras and not trans_paras:
+        return ""
+    if not origin_paras:
+        return "".join(_paragraph_html(p, False) for p in trans_paras)
+    if not trans_paras:
+        return "".join(_paragraph_html(p, True) for p in origin_paras)
+
+    if len(origin_paras) == len(trans_paras):
+        parts = []
+        for trans_para, origin_para in zip(trans_paras, origin_paras):
+            parts.append(_paragraph_html(trans_para, False))
+            parts.append(_paragraph_html(origin_para, True))
+        return "".join(parts)
+
+    # 段数不一致：降级为「先全译文、后全原文」，避免按索引错配
+    parts = [
+        f'<div style="{_WARN_STYLE}">'
+        f"⚠️ 原文 {len(origin_paras)} 段 / 译文 {len(trans_paras)} 段，数量不一致，已改为分段对照</div>"
+    ]
+    parts.extend(_paragraph_html(p, False) for p in trans_paras)
+    parts.append('<div style="margin-bottom:6px"></div>')
+    parts.extend(_paragraph_html(p, True) for p in origin_paras)
+    return "".join(parts)
 
 
 # ============================================================================
@@ -287,7 +344,9 @@ class MainWindow(QMainWindow):
         # 右侧面板状态
         self.origin_text = ""         # 当前原文
         self.translated_text = ""     # 当前译文
-        self.current_tab = "trans"    # 当前选中的 tab（默认译文）
+        self.current_tab = "bilingual"  # 当前视图态：trans / bilingual / origin（默认对照）
+        # 本次翻译任务发起时所在页的路径：用于校验结果是否属于当前页，防止串页
+        self._translation_page_path = ""
         
         # === 图片缓存与异步加载 ===
         self.current_file_index = -1        # 当前显示的文件在列表中的索引
@@ -519,7 +578,7 @@ class MainWindow(QMainWindow):
         tool_row2.addWidget(self.lang_label)
         right_layout.addLayout(tool_row2)
         
-        # --- 分段切换按钮："原文" / "译文" ---
+        # --- 分段切换按钮："译文" / "对照" / "原文" ---
         seg_container = QWidget()
         seg_container.setObjectName("segContainer")
         seg_container.setStyleSheet("""
@@ -534,10 +593,12 @@ class MainWindow(QMainWindow):
         seg_layout.setContentsMargins(0, 0, 0, 0)
         seg_layout.setSpacing(0)
         
-        self.btn_origin_seg = QPushButton("原文")
         self.btn_trans_seg = QPushButton("译文")
-        self.btn_origin_seg.setCheckable(True)
+        self.btn_bilingual_seg = QPushButton("对照")
+        self.btn_origin_seg = QPushButton("原文")
         self.btn_trans_seg.setCheckable(True)
+        self.btn_bilingual_seg.setCheckable(True)
+        self.btn_origin_seg.setCheckable(True)
         
         # 分段按钮样式（选中 / 未选中 / hover）
         seg_btn_style = """
@@ -558,14 +619,17 @@ class MainWindow(QMainWindow):
                 border: 1px solid #555;
             }
         """
-        self.btn_origin_seg.setStyleSheet(seg_btn_style)
         self.btn_trans_seg.setStyleSheet(seg_btn_style)
+        self.btn_bilingual_seg.setStyleSheet(seg_btn_style)
+        self.btn_origin_seg.setStyleSheet(seg_btn_style)
         
-        self.btn_origin_seg.clicked.connect(lambda: self._switch_tab("origin"))
         self.btn_trans_seg.clicked.connect(lambda: self._switch_tab("trans"))
+        self.btn_bilingual_seg.clicked.connect(lambda: self._switch_tab("bilingual"))
+        self.btn_origin_seg.clicked.connect(lambda: self._switch_tab("origin"))
         
-        seg_layout.addWidget(self.btn_origin_seg)
         seg_layout.addWidget(self.btn_trans_seg)
+        seg_layout.addWidget(self.btn_bilingual_seg)
+        seg_layout.addWidget(self.btn_origin_seg)
         right_layout.addWidget(seg_container)
         
         # --- QSplitter（垂直方向，分割共享文本区和总结区）---
@@ -641,8 +705,8 @@ class MainWindow(QMainWindow):
         splitter.setStretchFactor(2, 0)  # 右侧固定宽度
         splitter.setSizes([320, 580, 300])
 
-        # 默认选中"译文" tab
-        self._switch_tab("trans")
+        # 默认选中「对照」视图（译文 + 弱化原文逐段配对）
+        self._switch_tab("bilingual")
         
         # ===== 状态栏 =====
         self.status_bar = QStatusBar()
@@ -800,7 +864,7 @@ class MainWindow(QMainWindow):
         if removed:
             self.origin_text = ""
             self.translated_text = ""
-            self.shared_text_edit.clear()
+            self._render_panel()
             self.summary_text_edit.clear()
             # 清除后刷新左下角标识，避免仍显示「翻译已缓存」
             self.status_bar.showMessage(
@@ -824,7 +888,7 @@ class MainWindow(QMainWindow):
             self.translation_controller.clear_all_cache()
             self.origin_text = ""
             self.translated_text = ""
-            self.shared_text_edit.clear()
+            self._render_panel()
             self.summary_text_edit.clear()
             current_path = self.canvas.current_image_path
             if current_path:
@@ -841,6 +905,8 @@ class MainWindow(QMainWindow):
     def load_image(self, file_path: str):
         """加载指定路径的图片（由 file_selected 信号或键盘翻页驱动）"""
         self.current_file_index = self.file_browser.current_file_index
+        # 面板内容始终跟随当前页：先清空，再尝试渲染本页已有缓存
+        self._refresh_panel_for(file_path)
         self._update_page_info()
 
         pixmap = self.image_cache.get(file_path)
@@ -881,6 +947,7 @@ class MainWindow(QMainWindow):
             current_path = os.path.join(self.file_browser.current_folder, current_item.text())
             if image_path == current_path:
                 self.canvas.load_image(image_path, pixmap=pixmap)
+                self._refresh_panel_for(image_path)
                 self.status_bar.showMessage(self._file_status_message("已加载", image_path))
                 self._update_page_info()
                 self._prefetch_adjacent()
@@ -960,11 +1027,64 @@ class MainWindow(QMainWindow):
     # ===================== 分段切换 =====================
 
     def _switch_tab(self, tab):
+        """切换视图态（译文 / 对照 / 原文）并立即重绘"""
         self.current_tab = tab
-        self.btn_origin_seg.setChecked(tab == "origin")
         self.btn_trans_seg.setChecked(tab == "trans")
-        text = self.origin_text if tab == "origin" else self.translated_text
-        self.shared_text_edit.setText(text if text else "")
+        self.btn_bilingual_seg.setChecked(tab == "bilingual")
+        self.btn_origin_seg.setChecked(tab == "origin")
+        self._render_panel()
+
+    def _render_panel(self):
+        """按当前视图态重绘右侧面板（唯一渲染入口）
+
+        - trans     ：只显示译文
+        - origin    ：只显示原文
+        - bilingual ：按段落配对显示译文 + 弱化原文
+        """
+        if self.current_tab == "origin":
+            self.shared_text_edit.setPlainText(self.origin_text or "")
+        elif self.current_tab == "trans":
+            self.shared_text_edit.setPlainText(self.translated_text or "")
+        else:
+            self.shared_text_edit.setHtml(
+                build_bilingual_html(self.origin_text, self.translated_text)
+            )
+
+    # ===================== 右侧面板内容刷新 =====================
+
+    def _read_page_cache(self, image_path: str):
+        """读取指定页的翻译缓存；无缓存或读取异常时返回 None"""
+        if not image_path:
+            return None
+        try:
+            mtime = os.path.getmtime(image_path)
+        except OSError:
+            return None
+        try:
+            return self.translation_cache.get(image_path, mtime)
+        except Exception as e:
+            _logger.warning(f"读取翻译缓存失败: {e}")
+            return None
+
+    def _refresh_panel_for(self, image_path: str) -> bool:
+        """把右侧面板内容切换到指定页：先清空，命中缓存则渲染，否则保持空态。
+
+        返回是否命中缓存。面板内容与总结区始终只显示传入页面的内容，
+        避免翻页后残留上一页的译文与总结。
+        """
+        self.origin_text = ""
+        self.translated_text = ""
+        self.summary_text_edit.clear()
+
+        cached = self._read_page_cache(image_path)
+        if cached:
+            self.origin_text = cached.get("original", "")
+            self.translated_text = cached.get("translated", "")
+            self._fill_summary(cached.get("summary", {}) or {})
+
+        # 保持用户当前的视图选择（译文/对照/原文），仅重绘内容
+        self._render_panel()
+        return bool(cached)
 
     # ===================== 翻译回调 =====================
 
@@ -976,6 +1096,8 @@ class MainWindow(QMainWindow):
             self.status_bar.showMessage("已取消本次选区", 3000)
             return
         image_path = self.canvas.current_image_path or ""
+        # 记录结果所属页面，供 _on_translation_finished 校验是否串页
+        self._translation_page_path = image_path
         self.translation_controller.translate_region(image_path, pixmap, page_index=self.current_file_index)
 
     def _on_translation_stage(self, stage: str):
@@ -984,13 +1106,23 @@ class MainWindow(QMainWindow):
     def _on_translation_started(self):
         self.origin_text = ""
         self.translated_text = ""
-        self.shared_text_edit.clear()
+        self._render_panel()
+        self.summary_text_edit.clear()   # 总结区同样不能残留上一页内容
         self.status_bar.showMessage("翻译中...")
 
     def _on_translation_finished(self, origin_text, translated_text, summary_dict):
+        # 串页守卫：翻译过程中若用户已翻到别的页面，结果只写缓存、不污染当前面板
+        pending_path = self._translation_page_path
+        current_path = self.canvas.current_image_path or ""
+        self._translation_page_path = ""
+        if pending_path and current_path and pending_path != current_path:
+            self.status_bar.showMessage("后台翻译完成（非当前页，已写入缓存）", 5000)
+            return
+
         self.origin_text = origin_text
         self.translated_text = translated_text
-        self._switch_tab("trans")
+        # 新译文就绪：若用户当前在看「原文」则切到「对照」，否则尊重其当前选择
+        self._switch_tab("bilingual" if self.current_tab == "origin" else self.current_tab)
         self._fill_summary(summary_dict)
         self.status_bar.showMessage("翻译完成", 5000)
 
@@ -1016,6 +1148,7 @@ class MainWindow(QMainWindow):
             self.summary_text_edit.setPlainText("本页暂未生成总结")
 
     def _on_translation_error(self, error_msg):
+        self._translation_page_path = ""
         self.status_bar.showMessage(f"错误: {error_msg}")
         QMessageBox.warning(self, "翻译失败", error_msg)
 
@@ -1076,25 +1209,11 @@ class MainWindow(QMainWindow):
         if self.translation_controller.is_translating():
             return
 
-        # 从缓存读取结果并刷新右侧面板
-        try:
-            mtime = os.path.getmtime(image_path)
-            cached = self.translation_cache.get(image_path, mtime)
-            if cached:
-                self.origin_text = cached.get("original", "")
-                self.translated_text = cached.get("translated", "")
-                self._switch_tab("trans")
-                # 填充总结区
-                summary_dict = cached.get("summary", {})
-                if summary_dict and (summary_dict.get("plot") or summary_dict.get("notes")):
-                    self._fill_summary(summary_dict)
-                else:
-                    self.summary_text_edit.setPlainText("本页暂未生成总结")
-                self.status_bar.showMessage("预翻译缓存命中，已刷新", 3000)
-            else:
-                _logger.warning(f"预翻译页面完成但缓存未命中: {image_path}")
-        except Exception as e:
-            _logger.warning(f"预翻译页面完成刷新 UI 失败: {e}")
+        # 从缓存读取结果并刷新右侧面板（复用统一的页面面板刷新逻辑）
+        if self._refresh_panel_for(image_path):
+            self.status_bar.showMessage("预翻译缓存命中，已刷新", 3000)
+        else:
+            _logger.warning(f"预翻译页面完成但缓存未命中: {image_path}")
 
     def _on_prefetch_all_completed(self):
         """预翻译全部完成 → 状态栏提示 + 按钮恢复"""
@@ -1269,6 +1388,8 @@ class MainWindow(QMainWindow):
             self.status_bar.showMessage("请先打开一张图片", 3000)
             return
         image_path = self.canvas.current_image_path
+        # 记录结果所属页面，供 _on_translation_finished 校验是否串页
+        self._translation_page_path = image_path
         self.prefetch_manager.promote(image_path)
         self.translation_controller.translate_page(image_path, page_index=self.current_file_index)
     
