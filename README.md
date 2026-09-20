@@ -1,17 +1,17 @@
-# BubbleTrans v2.4
+# BubbleTrans v3.3
 
 漫画气泡翻译器，基于多模态大模型。识别 + 翻译 + 剧情总结，一次搞定。
 
-A comic speech-bubble translator powered by multimodal LLMs — OCR, translation, and page summary in one go.
+A comic speech-bubble translator powered by multimodal LLMs — text recognition, translation, and page summary in one go.
 
 ---
 
 ## 截图 / Screenshot
 
-![Main UI](file/翻译主界面_v2.4.png)
+![Main UI](file/翻译主界面_v3.3.webp)
 
-*翻译主界面：左侧文件列表 · 中间漫画画布 · 右侧分段切换译文 + 当页AI总结 · Material Design 深色主题*
-*Main UI: file list (left) · canvas (center) · segmented translation + AI summary (right) · Material Design dark theme*
+*翻译主界面：左侧文件列表 · 中间漫画画布 · 右侧「译文 / 对照 / 原文」三态（对照态逐段显示译文 + 灰色原文，便于核对识图顺序）+ 当页AI总结 · Material Design 深色主题*
+*Main UI: file list (left) · canvas (center) · three-state panel — translation / paired / original — pairing each translated paragraph with its greyed source text, plus AI page summary (right) · Material Design dark theme*
 
 ---
 
@@ -21,7 +21,7 @@ A comic speech-bubble translator powered by multimodal LLMs — OCR, translation
 
 - **全页翻译**：点击按钮，LLM 同时识别图片文字并翻译，右侧显示译文
 - **框选翻译**：鼠标拖框选择任意气泡区域单独翻译
-- **原文/译文分段切换**：共用文本区，一键切换，默认显示译文
+- **译文 / 对照 / 原文 三态视图**：默认「对照」，按段落逐段配对译文与原文（原文以灰色小字紧随），一眼核对识图顺序；也可一键只看译文或只看原文
 - **目标语言切换**：支持简体中文、日本語、한국어、English、Français 等
 
 ### AI 增强
@@ -41,7 +41,7 @@ A comic speech-bubble translator powered by multimodal LLMs — OCR, translation
 
 - **Full-page**: One click, LLM recognizes + translates all text on the page
 - **Area selection**: Drag-select any speech bubble for targeted translation
-- **Segmented switch**: Original/translation share one text area, default to translation
+- **Three-state view**: translation / paired / original — the paired view places each translated paragraph right above its greyed source text, so reading order can be checked at a glance
 - **Target language**: 简体中文, 日本語, 한국어, English, Français, and more
 
 ### AI-Powered
@@ -65,7 +65,7 @@ A comic speech-bubble translator powered by multimodal LLMs — OCR, translation
 4. Open Folder → 选择漫画文件夹
 5. 选中图片 → 点击「**翻译当前页**」
 6. 或左键拖框选择气泡区域翻译
-7. 右侧查看译文 + 剧情总结
+7. 右侧「对照」视图逐段查看译文与原文 + 剧情总结
 
 ---
 
