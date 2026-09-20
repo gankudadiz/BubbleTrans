@@ -204,12 +204,28 @@ class TranslationCache:
 
     def _is_error_entry(self, entry):
         """
-        判断缓存条目是否为错误内容（如 API 限流 429 错误文本）
+        判断缓存条目是否为无效内容
 
-        错误缓存特征：原文为空，译文以 "Error:" / "API Error:" 开头或包含错误码
+        无效特征有二：
+        1. 错误文本缓存：原文为空，译文以 "Error:" / "API Error:" 开头或包含错误码
+        2. 无正文条目：原文与译文都为空 —— 无论总结/备注有没有内容
+           （历史遗留 bug：解析失败返回空字符串时曾被当成翻译成功写入缓存，
+           结果该页永久显示空白，且不再触发重新翻译。总结有内容也不代表翻译成功，
+           正文缺失就是这条缓存坏了。）
+
+        参数:
+            entry: 数据库行字典
+
+        返回:
+            True 表示该条目应视为「无缓存」
         """
-        original = entry.get("original", "")
-        translated = entry.get("translated", "")
+        original = (entry.get("original") or "").strip()
+        translated = (entry.get("translated") or "").strip()
+
+        # 无正文条目：没有任何可显示的原文/译文，直接视为损坏缓存
+        if not original and not translated:
+            return True
+
         if not original and translated:
             if translated.startswith("Error:") or translated.startswith("API Error:"):
                 return True

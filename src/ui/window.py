@@ -381,6 +381,7 @@ class MainWindow(QMainWindow):
         self.batch_manager = BatchTranslationManager(self.translation_cache, max_concurrent=2, parent=self)
         self.batch_manager.progress_updated.connect(self._on_batch_progress)
         self.batch_manager.batch_finished.connect(self._on_batch_finished)
+        self.batch_manager.batch_failed_pages.connect(self._on_batch_failed_pages)
 
         # 文件浏览器（替代原来的左侧面板）
         self.file_browser = FileBrowser()
@@ -1365,6 +1366,22 @@ class MainWindow(QMainWindow):
             self.status_bar.showMessage(f"批量翻译完成：{success} 成功，{failed} 失败", 5000)
         else:
             self.status_bar.showMessage(f"批量翻译完成：{success} 页", 5000)
+
+    def _on_batch_failed_pages(self, failed_pages: list):
+        """批量翻译失败页清单：重试一次后仍失败的页面，弹窗列出并支持一键重译
+
+        参数:
+            failed_pages: [(页码 1-based, 文件名, 失败原因), ...]
+        """
+        if not failed_pages:
+            return
+        lines = [f"第 {page} 页 {name}：{reason}" for page, name, reason in failed_pages[:20]]
+        if len(failed_pages) > 20:
+            lines.append(f"…另有 {len(failed_pages) - 20} 页，详见日志")
+        msg = ("以下页面在自动重试后仍未翻译成功，已保持「未缓存」状态（不会显示空白内容）：\n\n"
+               + "\n".join(lines)
+               + "\n\n可稍后在批量翻译中只选这些页重新翻译。")
+        QMessageBox.warning(self, "批量翻译有失败页", msg)
 
     def _on_batch_pause_resume(self):
         """暂停/恢复切换"""

@@ -19,6 +19,7 @@ _logger = logging.getLogger("BubbleTrans")
 
 CHUNK_SIZE = 5   # 每块页数
 MAX_RANGE = 50   # 单次最大翻译页数
+RETRY_DELAY = 1.5  # 失败页重试前等待秒数（给限流留出恢复时间）
 
 
 class BatchTranslationManager(QObject):
@@ -31,7 +32,8 @@ class BatchTranslationManager(QObject):
 
     # 信号
     progress_updated = pyqtSignal(int, int)    # (completed, total)
-    batch_finished = pyqtSignal(int, int)       # (success, failed)
+    batch_finished = pyqtSignal(int, int)      # (success, failed)
+    batch_failed_pages = pyqtSignal(list)      # [(page_number_1based, error_msg), ...]
     batch_paused = pyqtSignal()
     batch_resumed = pyqtSignal()
 
@@ -46,6 +48,7 @@ class BatchTranslationManager(QObject):
         self._failed = 0
         self._total = 0
         self._context_engine = None
+        self._failed_pages = []   # [(页码, 失败原因)]
 
     def set_context_engine(self, engine):
         """设置上下文引擎（PDR-03 提供）"""
@@ -63,6 +66,7 @@ class BatchTranslationManager(QObject):
         self._total = len(file_paths)
         self._cancelled = False
         self._paused = False
+        self._failed_pages = []
 
         # 分块
         chunks = []
@@ -91,18 +95,29 @@ class BatchTranslationManager(QObject):
                 except Exception:
                     pass
 
-            # 处理当前块（把前情提要传入 Worker）
-            results = self._process_chunk(chunk_paths, chunk_start_page, context=context)
+            # 本块内 路径 → 块内偏移（image_path 理论可能重复，用显式映射保证页码正确）
+            path_offsets = {}
+            for idx, p in enumerate(chunk_paths):
+                path_offsets.setdefault(p, idx)
+
+            # 处理当前块（内部已对失败页做一次重试）
+            results, errors = self._process_chunk(chunk_paths, chunk_start_page, context=context)
 
             # 写入缓存 + 更新进度
             for path, result in results.items():
+                # 用显式映射取页码：image_path 在极端情况下可能重复，list.index() 会取到第一个
+                offset = path_offsets.get(path, 0)
                 if result is not None:
                     origin, translated, summary = result
-                    page_index = chunk_start_page + chunk_paths.index(path)
-                    self._write_cache(path, page_index, origin, translated, summary)
+                    self._write_cache(path, chunk_start_page + offset, origin, translated, summary)
                     self._completed += 1
                 else:
                     self._failed += 1
+                    self._failed_pages.append(
+                        (chunk_start_page + offset + 1,
+                         os.path.basename(path),
+                         errors.get(path, "翻译失败或返回内容为空"))
+                    )
 
             self.progress_updated.emit(self._completed, self._total)
             QApplication.processEvents()  # 让 UI 立即刷新进度条
@@ -111,6 +126,8 @@ class BatchTranslationManager(QObject):
                 break
 
         self.progress_updated.emit(self._completed, self._total)
+        if self._failed_pages:
+            self.batch_failed_pages.emit(list(self._failed_pages))
         self.batch_finished.emit(self._completed, self._failed)
 
     def pause(self):
@@ -153,16 +170,26 @@ class BatchTranslationManager(QObject):
         except Exception:
             pass
 
-    def _process_chunk(self, chunk_paths, chunk_start_page, context=None):
+    def _process_chunk(self, chunk_paths, chunk_start_page, context=None, allow_retry=True):
         """组内并发翻译：启动所有 worker，高频 poll 等待完成。
 
         context 为本 chunk 共享的前情提要文本（通常来自上一 chunk 已写入缓存的 plot）。
         同 chunk 内页面并发执行，因此共用块开始前构建好的同一份上下文。
+
+        参数:
+            allow_retry: 本块结束后是否对失败页做一次整块重试。
+                         重试块自身传 False，避免无限递归重试。
+
+        返回:
+            (results, errors) 二元组
+            - results: {image_path: (origin, translated, summary) | None}
+            - errors:  {image_path: 失败原因}（仅失败页）
         """
         from engine.workers import TranslationWorker
 
         workers = []
         results = {}
+        errors = {}
         lock = threading.Lock()
         completed_count = [0]
         total = len(chunk_paths)
@@ -178,6 +205,7 @@ class BatchTranslationManager(QObject):
         def on_page_error(path, error_msg):
             with lock:
                 results[path] = None
+                errors[path] = error_msg
                 completed_count[0] += 1
                 if completed_count[0] == total:
                     event.set()
@@ -211,9 +239,38 @@ class BatchTranslationManager(QObject):
                         w.wait(500)
                 break
 
+        # 补记超时/取消导致的未回调页面：不能留下既无结果也无错误的幽灵条目
+        with lock:
+            for path in chunk_paths:
+                if path not in results:
+                    results[path] = None
+                    errors[path] = "翻译超时或已取消"
+
         # 清理
         for w in workers:
             w.deleteLater()
         self._workers = []
 
-        return results
+        failed = [p for p in chunk_paths if results.get(p) is None]
+        if failed:
+            for p in failed:
+                _logger.warning(
+                    f"批量翻译本页失败: {os.path.basename(p)} — {errors.get(p, '未知原因')}"
+                )
+
+        # 失败页重试一次（通常是并发限流或模型输出被截断，隔一会儿重发即可成功）
+        if failed and allow_retry and not self._cancelled:
+            _logger.info(f"批量翻译重试 {len(failed)} 页（等待 {RETRY_DELAY}s 后重发）")
+            QThread.msleep(int(RETRY_DELAY * 1000))
+            QApplication.processEvents()
+            retry_results, retry_errors = self._process_chunk(
+                failed, chunk_start_page, context=context, allow_retry=False
+            )
+            for path, result in retry_results.items():
+                if result is not None:
+                    results[path] = result
+                    errors.pop(path, None)
+                else:
+                    errors[path] = retry_errors.get(path, errors.get(path, "翻译失败"))
+
+        return results, errors

@@ -202,17 +202,21 @@ class PrefetchManager(QObject):
 
     def _on_worker_finished(self, path, origin_text, translated_text, summary_dict):
         """worker 翻译完成回调 - 写入缓存并更新状态"""
-        # 写入缓存
-        try:
-            mtime = os.path.getmtime(path)
-            self._cache.set(path, mtime, {
-                "original": origin_text,
-                "translated": translated_text,
-                "summary": summary_dict,
-            })
-            self._cache.save()
-        except Exception as e:
-            _logger.warning(f"预翻译缓存写入失败 ({path}): {e}")
+        # 写入缓存（空结果不写：避免空内容被当成「已缓存」，该页永久显示空白）
+        has_content = bool((origin_text or "").strip() or (translated_text or "").strip())
+        if not has_content:
+            _logger.warning(f"预翻译结果为空，跳过缓存写入 ({path})")
+        else:
+            try:
+                mtime = os.path.getmtime(path)
+                self._cache.set(path, mtime, {
+                    "original": origin_text,
+                    "translated": translated_text,
+                    "summary": summary_dict,
+                })
+                self._cache.save()
+            except Exception as e:
+                _logger.warning(f"预翻译缓存写入失败 ({path}): {e}")
 
         # 发射单页完成信号（让 window 判断是否需要刷新 UI）
         self.page_completed.emit(path)

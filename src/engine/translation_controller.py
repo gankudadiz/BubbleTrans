@@ -8,10 +8,13 @@ BubbleTrans - 翻译编排控制器
 
 import os
 import uuid
+import logging
 from PyQt6.QtCore import QObject, pyqtSignal
 from engine.llm import llm_engine
 from engine.workers import TranslationWorker
 from utils.paths import get_project_cache_dir
+
+_logger = logging.getLogger("BubbleTrans")
 
 
 class TranslationController(QObject):
@@ -84,7 +87,11 @@ class TranslationController(QObject):
         """Worker 完成 → 写缓存 → 发射结果信号"""
         # 写缓存（仅非临时文件，且结果不是来自缓存命中）
         current_path = self._translating_image_path
-        if current_path and os.path.exists(current_path) and not llm_engine.last_from_cache:
+        has_content = bool((origin_text or "").strip() or (translated_text or "").strip())
+        if not has_content:
+            # 兜底：解析层已拦截空结果，这里再挡一次，避免空内容覆盖/污染缓存
+            _logger.warning(f"翻译结果为空，跳过写缓存: {os.path.basename(current_path) if current_path else '?'}")
+        elif current_path and os.path.exists(current_path) and not llm_engine.last_from_cache:
             if not self._is_temp_image:
                 mtime = os.path.getmtime(current_path)
                 self._cache.set(current_path, mtime, {

@@ -62,6 +62,30 @@ class TranslationError(Exception):
 
 
 # ============================================================================
+# 空页标记 — 模型显式声明"本页确实没有文字"时使用的占位符
+# ============================================================================
+# 历史上模型遇到无字页时会直接把标签内容留空，导致调用方无法区分
+# "这页本来就没字" 和 "这次输出坏了"。现在要求模型显式写标记，
+# 只有解析到这个标记才允许把空文本当作成功结果缓存。
+EMPTY_PAGE_MARKERS = (
+    "本页无文字",
+    "[无文字]",
+    "[本页无文字]",
+    "（本页无文字）",
+    "(本页无文字)",
+    "[no text]",
+)
+
+
+def _is_empty_page_marker(text: str) -> bool:
+    """判断解析出的段落文本是否为模型显式声明的"本页无文字"标记"""
+    if not text:
+        return False
+    normalized = text.strip().lower()
+    return any(marker.lower() in normalized for marker in EMPTY_PAGE_MARKERS)
+
+
+# ============================================================================
 # LLMEngine 类 - 大语言模型引擎
 # ============================================================================
 # 封装与LLM API的所有交互逻辑
@@ -392,6 +416,8 @@ class LLMEngine:
 - 原文中的英文如全是大写（美漫常见格式），请在<原文>中转为正常大小写格式以便中文读者阅读（如"I'M GOING"→"I'm going"）。拟声词保留原样
 - 专有名词（人名、地名、组织等）：翻译为中文，并在其后用括号标注原文。不确定译名时保留原文
 - 不确定的内容保留原文并标注[?]
+- 无论本页文字多少，<原文>、<{lang_tag}>、<总结> 三个标签块必须全部输出，顺序不变。禁止只输出总结而省略原文和译文
+- 如果本页确实没有任何文字（纯画面页），请在 <原文> 和 <{lang_tag}> 里都写"本页无文字"，不要留空
 
 <总结>
 <剧情>
@@ -405,35 +431,66 @@ class LLMEngine:
     def _parse_response(self, response_text, target_lang):
         """
         解析LLM返回的结果
-        
+
         从带XML标签的响应中提取原文、译文和总结
-        
+
         参数:
             response_text: LLM返回的原始文本
             target_lang: 目标语言
-            
+
         返回:
             (origin_text, translated_text, summary_dict) 三元组
             - origin_text: 识别到的原文文本（段落间 \n\n 分隔）
             - translated_text: 翻译后的译文文本（段落间 \n\n 分隔）
             - summary_dict: 包含"plot"（剧情总结）和"notes"（翻译备注）的字典
+
+        异常:
+            TranslationError: 响应缺少 <原文> / <目标语言> 标签，或解析结果为空。
+                这类响应属于「模型输出坏了」（被 max_tokens 截断、只回了总结、
+                或者干脆只回了一句话），必须报错而不是静默返回空字符串 ——
+                否则空结果会被当成翻译成功写进缓存，该页将永久显示空白。
         """
         lang_tag = self._get_language_tag(target_lang)
-        
+
         # 提取原文（标签后可能有或没有换行）
         origin_match = re.search(r'<原文>\s*(.*?)</原文>', response_text, re.DOTALL)
         origin_text = origin_match.group(1).strip() if origin_match else ""
-        
+
         # 提取译文（标签后可能有或没有换行）
         trans_pattern = rf'<{re.escape(lang_tag)}>\s*(.*?)</{re.escape(lang_tag)}>'
         trans_match = re.search(trans_pattern, response_text, re.DOTALL)
         translated_text = trans_match.group(1).strip() if trans_match else ""
-        
+
+        # ===== 严格校验：缺标签或内容为空 → 判定为失败输出 =====
+        # 例外：模型在两边都显式声明"本页无文字"时，说明这是真的无字页，允许空文本
+        empty_page = (
+            origin_match is not None
+            and trans_match is not None
+            and _is_empty_page_marker(origin_text)
+            and _is_empty_page_marker(translated_text)
+        )
+        if not empty_page:
+            if not origin_match:
+                raise TranslationError(
+                    "模型输出缺少 <原文> 段落（可能被截断或未按格式输出），已放弃本次结果，请重试"
+                )
+            if not trans_match:
+                raise TranslationError(
+                    f"模型输出缺少 <{lang_tag}> 段落（可能被截断或未按格式输出），已放弃本次结果，请重试"
+                )
+            if not origin_text:
+                raise TranslationError("模型返回的 <原文> 为空，已放弃本次结果，请重试")
+            if not translated_text:
+                raise TranslationError(f"模型返回的 <{lang_tag}> 译文为空，已放弃本次结果，请重试")
+
         # 后处理：强制段落分隔 + 大小写归一化
+        if empty_page:
+            origin_text = ""
+            translated_text = ""
         origin_text = self._normalize_paragraphs(origin_text)
         translated_text = self._normalize_paragraphs(translated_text)
         origin_text = self._normalize_case(origin_text)
-        
+
         # 提取总结
         plot_text = ""
         notes_text = ""
@@ -446,9 +503,9 @@ class LLMEngine:
             notes_match = re.search(r'<备注>\s*(.*?)</备注>', summary_content, re.DOTALL)
             if notes_match:
                 notes_text = notes_match.group(1).strip()
-        
+
         summary_dict = {"plot": plot_text, "notes": notes_text}
-        
+
         return origin_text, translated_text, summary_dict
     
     def _normalize_paragraphs(self, text):
