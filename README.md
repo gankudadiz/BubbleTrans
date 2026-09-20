@@ -1,4 +1,4 @@
-# BubbleTrans v3.3
+# BubbleTrans v3.3.0
 
 漫画气泡翻译器，基于多模态大模型。识别 + 翻译 + 剧情总结，一次搞定。
 
@@ -8,7 +8,7 @@ A comic speech-bubble translator powered by multimodal LLMs — text recognition
 
 ## 截图 / Screenshot
 
-![Main UI](file/翻译主界面_v3.3.webp)
+![Main UI](file/翻译主界面_v3.3.0.webp)
 
 *翻译主界面：左侧文件列表 · 中间漫画画布 · 右侧「译文 / 对照 / 原文」三态（对照态逐段显示译文 + 灰色原文，便于核对识图顺序）+ 当页AI总结 · Material Design 深色主题*
 *Main UI: file list (left) · canvas (center) · three-state panel — translation / paired / original — pairing each translated paragraph with its greyed source text, plus AI page summary (right) · Material Design dark theme*
