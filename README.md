@@ -21,6 +21,7 @@ A comic speech-bubble translator powered by multimodal LLMs — text recognition
 
 - **全页翻译**：点击按钮，LLM 同时识别图片文字并翻译，右侧显示译文
 - **框选翻译**：鼠标拖框选择任意气泡区域单独翻译
+- **批量翻译**：按页码范围一次性翻译多页，带进度条与暂停/取消
 - **译文 / 对照 / 原文 三态视图**：默认「对照」，按段落逐段配对译文与原文（原文以灰色小字紧随），一眼核对识图顺序；也可一键只看译文或只看原文
 - **目标语言切换**：支持简体中文、日本語、한국어、English、Français 等
 
@@ -32,6 +33,10 @@ A comic speech-bubble translator powered by multimodal LLMs — text recognition
 ### 体验
 
 - 左右方向键翻页 · 右键拖拽平移 · 滚轮缩放
+- **压缩包直读**：直接打开 `.cbz` / `.zip` / `.cbr`，解压一次后自动缓存，重开秒进
+- **预翻译**：翻页时后台预取后续页（页数与并发可调），翻到即读
+- **翻译缓存**：结果存本地 SQLite，重复打开同一页不再消耗 Token
+- **存储与缓存管理**：设置中查看图片缓存 / 翻译记录占用，并一键清理
 - 配置档案：多套 API 配置（不同中转站/模型）一键切换
 - 兼容任何 OpenAI 兼容中转站（one-api / new-api / OpenRouter 等）
 
@@ -41,6 +46,7 @@ A comic speech-bubble translator powered by multimodal LLMs — text recognition
 
 - **Full-page**: One click, LLM recognizes + translates all text on the page
 - **Area selection**: Drag-select any speech bubble for targeted translation
+- **Batch translation**: Translate a page range in one go, with a progress bar plus pause/cancel
 - **Three-state view**: translation / paired / original — the paired view places each translated paragraph right above its greyed source text, so reading order can be checked at a glance
 - **Target language**: 简体中文, 日本語, 한국어, English, Français, and more
 
@@ -52,6 +58,10 @@ A comic speech-bubble translator powered by multimodal LLMs — text recognition
 ### Quality of Life
 
 - Arrow keys to flip pages · right-drag to pan · scroll to zoom
+- **Read archives directly**: Open `.cbz` / `.zip` / `.cbr` — extracted once, cached, instant on reopen
+- **Prefetch**: Background-translate the next pages on page turn (page count and concurrency configurable)
+- **Translation cache**: Results stored in a local SQLite DB — reopening a page costs no tokens
+- **Storage management**: Inspect and clear image cache / translation records from Settings
 - Multi-profile API management — switch proxies/models with one click
 - Works with any OpenAI-compatible API gateway
 
