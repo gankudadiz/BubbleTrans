@@ -45,5 +45,8 @@ logs/
 .slim/deepwork/
 
 # 本地执行计划目录与 Agent 指南配置
-plans/
+# docs/ 与 plans/ 不在本仓库维护：项目内为指向项目外文档目录的目录联接（mklink /J）
+# 实测目录联接在 git 眼里就是目录（带不带尾斜杠都能命中），统一用不带斜杠的写法
+/docs
+/plans
 AGENT.md
