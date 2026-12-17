@@ -6,12 +6,19 @@ A comic speech-bubble translator powered by multimodal LLMs — text recognition
 
 ---
 
-## 截图 / Screenshot
+## 截图 / Screenshots
 
 ![Main UI](file/翻译主界面_v3.3.0.webp)
 
 *翻译主界面：左侧文件列表 · 中间漫画画布 · 右侧「译文 / 对照 / 原文」三态（对照态逐段显示译文 + 灰色原文，便于核对识图顺序）+ 当页AI总结 · Material Design 深色主题*
 *Main UI: file list (left) · canvas (center) · three-state panel — translation / paired / original — pairing each translated paragraph with its greyed source text, plus AI page summary (right) · Material Design dark theme*
+
+### 图上译文 / On-page overlay
+
+![On-page overlay](file/图上译文_演示.png)
+
+*图上译文：翻译时由同一多模态模型返回文字位置，中文直接覆盖在漫画气泡上；右侧仍保留对照、剧情总结和翻译备注。工具栏可随时开关，Settings 可调字号与卡片模式。*
+*On-page overlay: the same multimodal model returns text positions with the translation, so translated cards are drawn directly over the comic. The side panel still keeps paired text, page summary, and notes. Toggle it from the toolbar; adjust font and card settings in Settings.*
 
 ---
 
@@ -23,6 +30,8 @@ A comic speech-bubble translator powered by multimodal LLMs — text recognition
 - **框选翻译**：鼠标拖框选择任意气泡区域单独翻译
 - **批量翻译**：按页码范围一次性翻译多页，带进度条与暂停/取消
 - **译文 / 对照 / 原文 三态视图**：默认「对照」，按段落逐段配对译文与原文（原文以灰色小字紧随），一眼核对识图顺序；也可一键只看译文或只看原文
+- **图上译文（Overlay）**：翻译时让同一多模态模型同时返回文字位置，直接在漫画上覆盖显示译文，不拆成两次请求。字号、最小字号、卡片模式、字号基准可在 Settings 调整，工具栏可随时开关。旧缓存会自动补位置，解析失败时自动回退右侧栏
+- **长上下文模式**：Settings 可标记模型支持 1M 上下文，批量翻译会带入更多前页剧情；不改变图片分辨率和 OCR 方式
 - **目标语言切换**：支持简体中文、日本語、한국어、English、Français 等
 
 ### AI 增强
@@ -48,6 +57,8 @@ A comic speech-bubble translator powered by multimodal LLMs — text recognition
 - **Area selection**: Drag-select any speech bubble for targeted translation
 - **Batch translation**: Translate a page range in one go, with a progress bar plus pause/cancel
 - **Three-state view**: translation / paired / original — the paired view places each translated paragraph right above its greyed source text, so reading order can be checked at a glance
+- **On-page overlay**: the same multimodal model can return text positions with the translation in one request, so translated cards are drawn over the comic. Font size, minimum font size, card mode, and font reference are configurable in Settings; the toolbar toggles the overlay. Old cache entries automatically request positions; parsing failures fall back to the side panel
+- **Long-context mode**: a Settings checkbox marks the model as 1M-context capable, letting batch translation carry more previous-page plot context. It does not change image resolution or OCR behavior
 - **Target language**: 简体中文, 日本語, 한국어, English, Français, and more
 
 ### AI-Powered
@@ -76,6 +87,7 @@ A comic speech-bubble translator powered by multimodal LLMs — text recognition
 5. 选中图片 → 点击「**翻译当前页**」
 6. 或左键拖框选择气泡区域翻译
 7. 右侧「对照」视图逐段查看译文与原文 + 剧情总结
+8. 可选：点击工具栏「图上译文」直接看漫画上的中文覆盖；在 Settings → 图上译文 / Overlay 调整字号、卡片模式等
 
 ---
 
@@ -122,6 +134,7 @@ Only 4 packages. PaddleOCR / paddlepaddle from v1.0 are completely removed.
 | `profiles` | 多套 API 配置，Settings 中切换 |
 | `active_profile` | 当前激活的配置档案 |
 | `target_lang` | 目标翻译语言 |
+| `overlay_*` | 图上译文开关、字号、卡片模式等，可在 Settings 中调整 |
 
 `config.json` 包含 API Key，已在 `.gitignore` 中排除。
 
