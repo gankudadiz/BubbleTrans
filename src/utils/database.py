@@ -66,6 +66,7 @@ class Database:
                 translated  TEXT,
                 plot        TEXT,
                 notes       TEXT,
+                blocks_json TEXT,
                 updated_at  TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_folder_page
@@ -73,6 +74,11 @@ class Database:
             CREATE INDEX IF NOT EXISTS idx_image_path
                 ON translations(image_path);
         """)
+        # 兼容旧库：已有 translations 表可能没有 blocks_json 列
+        try:
+            self._conn.execute("ALTER TABLE translations ADD COLUMN blocks_json TEXT")
+        except sqlite3.OperationalError:
+            pass
         self._conn.commit()
 
     # ===================== 写入（带重试） =====================
@@ -190,7 +196,7 @@ class Database:
 
     def set(self, cache_key: str, folder_path: str, page_index: int | None,
             image_path: str, original: str, translated: str,
-            plot: str, notes: str) -> None:
+            plot: str, notes: str, blocks_json: str = "") -> None:
         """
         写入缓存条目
 
@@ -203,13 +209,14 @@ class Database:
             translated: 译文
             plot: 剧情总结
             notes: 翻译备注
+            blocks_json: 图上译文的 blocks JSON（可选）
         """
         now = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
         self._execute_with_retry("""
             INSERT OR REPLACE INTO translations
-            (cache_key, folder_path, page_index, image_path, original, translated, plot, notes, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (cache_key, folder_path, page_index, image_path, original, translated, plot, notes, now))
+            (cache_key, folder_path, page_index, image_path, original, translated, plot, notes, blocks_json, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (cache_key, folder_path, page_index, image_path, original, translated, plot, notes, blocks_json, now))
 
         # 写入后检查 LRU
         self._evict_lru()

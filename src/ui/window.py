@@ -88,6 +88,7 @@ _logger = logging.getLogger("BubbleTrans")
 # llm.py:      大语言模型翻译引擎
 # ============================================================================
 from ui.canvas import ImageCanvas
+from ui.overlay_toggle import OverlayToggleButton
 from ui.settings import SettingsDialog
 from engine.llm import llm_engine
 from utils.cache import TranslationCache
@@ -345,6 +346,7 @@ class MainWindow(QMainWindow):
         self.origin_text = ""         # 当前原文
         self.translated_text = ""     # 当前译文
         self.current_tab = "bilingual"  # 当前视图态：trans / bilingual / origin（默认对照）
+        self.current_blocks = []      # 当前页图上译文的 blocks（含 0..1000 bbox）
         # 本次翻译任务发起时所在页的路径：用于校验结果是否属于当前页，防止串页
         self._translation_page_path = ""
         
@@ -432,6 +434,16 @@ class MainWindow(QMainWindow):
         settings_action.triggered.connect(self.open_settings)
         settings_action.setToolTip("设置 (快捷键、API 配置)")
         toolbar.addAction(settings_action)
+
+        # "图上译文"开关：文字 + 右侧滑动开关，避免选中态把文字本身染色
+        self.overlay_toggle = OverlayToggleButton(
+            "图上译文",
+            checked=bool(load_config().get("overlay_enabled", True)),
+            parent=self,
+        )
+        self.overlay_toggle.setToolTip("在漫画上覆盖显示译文（可随时切回原图）")
+        self.overlay_toggle.toggled.connect(self._on_overlay_toggled)
+        toolbar.addWidget(self.overlay_toggle)
 
         # ===== 主布局 =====
         central_widget = QWidget()
@@ -889,7 +901,9 @@ class MainWindow(QMainWindow):
             self.translation_controller.clear_all_cache()
             self.origin_text = ""
             self.translated_text = ""
+            self.current_blocks = []
             self._render_panel()
+            self._apply_overlay()
             self.summary_text_edit.clear()
             current_path = self.canvas.current_image_path
             if current_path:
@@ -913,6 +927,7 @@ class MainWindow(QMainWindow):
         pixmap = self.image_cache.get(file_path)
         if pixmap is not None:
             self.canvas.load_image(file_path, pixmap=pixmap)
+            self._apply_overlay()
             self.status_bar.showMessage(self._file_status_message("选中", file_path))
             self._update_page_info()
             self._set_translating(False)
@@ -949,6 +964,7 @@ class MainWindow(QMainWindow):
             if image_path == current_path:
                 self.canvas.load_image(image_path, pixmap=pixmap)
                 self._refresh_panel_for(image_path)
+                self._apply_overlay()
                 self.status_bar.showMessage(self._file_status_message("已加载", image_path))
                 self._update_page_info()
                 self._prefetch_adjacent()
@@ -1023,7 +1039,34 @@ class MainWindow(QMainWindow):
 
     def open_settings(self):
         dlg = SettingsDialog(self)
-        dlg.exec()
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            # 设置可能改了字号/开关，立即重绘当前页 overlay
+            if hasattr(self, "overlay_toggle"):
+                self.overlay_toggle.setChecked(bool(load_config().get("overlay_enabled", True)))
+            self._apply_overlay()
+
+    def _overlay_settings(self):
+        """从 config.json 读取当前 overlay 渲染设置。"""
+        config = load_config()
+        return {
+            "enabled": bool(config.get("overlay_enabled", True)),
+            "font_px": int(config.get("overlay_font_px", 40) or 40),
+            "font_reference_height": int(config.get("overlay_font_reference_height", 3057) or 3057),
+            "min_font_px": int(config.get("overlay_min_font_px", 10) or 10),
+            "card_size": str(config.get("overlay_card_size", "text") or "text"),
+            "font_reference": str(config.get("overlay_font_reference", "height") or "height"),
+        }
+
+    def _apply_overlay(self):
+        """把当前页 blocks 画到画布上；没有 blocks 时清除旧图层。"""
+        if not hasattr(self, "canvas"):
+            return
+        self.canvas.set_overlay(self.current_blocks, self._overlay_settings())
+
+    def _on_overlay_toggled(self, checked: bool):
+        save_config({"overlay_enabled": bool(checked)})
+        llm_engine.overlay_enabled = bool(checked)
+        self._apply_overlay()
 
     # ===================== 分段切换 =====================
 
@@ -1075,13 +1118,16 @@ class MainWindow(QMainWindow):
         """
         self.origin_text = ""
         self.translated_text = ""
+        self.current_blocks = []
         self.summary_text_edit.clear()
 
         cached = self._read_page_cache(image_path)
         if cached:
             self.origin_text = cached.get("original", "")
             self.translated_text = cached.get("translated", "")
-            self._fill_summary(cached.get("summary", {}) or {})
+            summary = cached.get("summary", {}) or {}
+            self.current_blocks = summary.get("blocks", []) or []
+            self._fill_summary(summary)
 
         # 保持用户当前的视图选择（译文/对照/原文），仅重绘内容
         self._render_panel()
@@ -1107,7 +1153,9 @@ class MainWindow(QMainWindow):
     def _on_translation_started(self):
         self.origin_text = ""
         self.translated_text = ""
+        self.current_blocks = []
         self._render_panel()
+        self._apply_overlay()
         self.summary_text_edit.clear()   # 总结区同样不能残留上一页内容
         self.status_bar.showMessage("翻译中...")
 
@@ -1122,9 +1170,11 @@ class MainWindow(QMainWindow):
 
         self.origin_text = origin_text
         self.translated_text = translated_text
+        self.current_blocks = (summary_dict or {}).get("blocks", []) or []
         # 新译文就绪：若用户当前在看「原文」则切到「对照」，否则尊重其当前选择
         self._switch_tab("bilingual" if self.current_tab == "origin" else self.current_tab)
         self._fill_summary(summary_dict)
+        self._apply_overlay()
         self.status_bar.showMessage("翻译完成", 5000)
 
     def _fill_summary(self, summary_dict):
@@ -1212,6 +1262,7 @@ class MainWindow(QMainWindow):
 
         # 从缓存读取结果并刷新右侧面板（复用统一的页面面板刷新逻辑）
         if self._refresh_panel_for(image_path):
+            self._apply_overlay()
             self.status_bar.showMessage("预翻译缓存命中，已刷新", 3000)
         else:
             _logger.warning(f"预翻译页面完成但缓存未命中: {image_path}")
@@ -1366,6 +1417,10 @@ class MainWindow(QMainWindow):
             self.status_bar.showMessage(f"批量翻译完成：{success} 成功，{failed} 失败", 5000)
         else:
             self.status_bar.showMessage(f"批量翻译完成：{success} 页", 5000)
+        # 批量翻译可能包含当前页：刷新面板和 overlay
+        current_path = self.canvas.current_image_path
+        if current_path and self._refresh_panel_for(current_path):
+            self._apply_overlay()
 
     def _on_batch_failed_pages(self, failed_pages: list):
         """批量翻译失败页清单：重试一次后仍失败的页面，弹窗列出并支持一键重译

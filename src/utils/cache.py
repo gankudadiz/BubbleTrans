@@ -15,6 +15,7 @@ BubbleTrans - 翻译缓存管理器
 
 import os
 import sys
+import json
 import hashlib
 import logging
 import threading
@@ -116,6 +117,7 @@ class TranslationCache:
                     "summary": {
                         "plot": entry.get("plot", ""),
                         "notes": entry.get("notes", ""),
+                        "blocks": self._parse_blocks(entry.get("blocks_json", "")),
                     },
                     "timestamp": entry.get("updated_at", ""),
                 }
@@ -142,12 +144,15 @@ class TranslationCache:
             image_path: 图片文件路径
             mtime: 文件修改时间戳
             data: {"original": str, "translated": str, "summary": dict}
+                  summary 可含 blocks: 图上译文的 bbox 列表
             page_index: 页码（0-based，翻译启动时捕获）
         """
         with self._lock:
             key = self._make_key(image_path, mtime)
             folder_path = os.path.dirname(image_path)
             summary = data.get("summary", {}) or {}
+            blocks = summary.get("blocks", []) if isinstance(summary, dict) else []
+            blocks_json = json.dumps(blocks, ensure_ascii=False) if blocks else ""
             self._db.set(
                 cache_key=key,
                 folder_path=folder_path,
@@ -157,8 +162,20 @@ class TranslationCache:
                 translated=data.get("translated", ""),
                 plot=summary.get("plot", "") if isinstance(summary, dict) else "",
                 notes=summary.get("notes", "") if isinstance(summary, dict) else "",
+                blocks_json=blocks_json,
             )
             _logger.info(f"缓存写入: {os.path.basename(image_path)} (key={key[:8]}...) total={self._db.count()}")
+
+    @staticmethod
+    def _parse_blocks(raw):
+        """把数据库里的 blocks_json 解析为列表；坏数据返回空列表。"""
+        if not raw:
+            return []
+        try:
+            value = json.loads(raw)
+            return value if isinstance(value, list) else []
+        except Exception:
+            return []
 
     def save(self):
         """
@@ -195,6 +212,7 @@ class TranslationCache:
                     "summary": {
                         "plot": entry.get("plot", ""),
                         "notes": entry.get("notes", ""),
+                        "blocks": self._parse_blocks(entry.get("blocks_json", "")),
                     },
                     "timestamp": entry.get("updated_at", ""),
                 }

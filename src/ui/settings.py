@@ -37,7 +37,8 @@ from PyQt6.QtWidgets import (
     QApplication,      # 应用程序对象
     QTextEdit,         # 多行文本编辑框
     QComboBox,         # 下拉选择框
-    QGroupBox          # 分组框
+    QGroupBox,         # 分组框
+    QSpinBox           # 数字调节框
 )
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtCore import QUrl
@@ -143,7 +144,7 @@ class SettingsDialog(QDialog):
         """
         super().__init__(parent)
         self.setWindowTitle("Settings")
-        self.resize(520, 420)
+        self.resize(560, 720)
         # 未落盘的草稿档案名（None 表示当前没有草稿）
         # 草稿只存在于本对话框内存中：不写 config.json、不改动引擎激活档案
         self._draft_profile_name = None
@@ -329,7 +330,57 @@ class SettingsDialog(QDialog):
         form.addRow("并发数:", self.prefetch_concurrent_combo)
         
         layout.addLayout(form)
-        
+
+        # ===== 图上译文 / Overlay =====
+        overlay_group = QGroupBox("图上译文 / Overlay")
+        overlay_layout = QVBoxLayout(overlay_group)
+        overlay_form = QFormLayout()
+
+        self.overlay_check = QCheckBox("在漫画上覆盖显示译文（图上译文）")
+        self.overlay_check.setChecked(bool(config.get("overlay_enabled", True)))
+        self.overlay_check.setToolTip("开启后，翻译请求会同时要求模型返回文字位置；失败时自动回退右侧栏")
+        overlay_form.addRow("", self.overlay_check)
+
+        self.overlay_font_spin = QSpinBox()
+        self.overlay_font_spin.setRange(20, 80)
+        self.overlay_font_spin.setSuffix(" px")
+        self.overlay_font_spin.setValue(int(config.get("overlay_font_px", 40) or 40))
+        self.overlay_font_spin.setToolTip("参考页高 3057px 下的字号；实际字号会按页面高度缩放")
+        overlay_form.addRow("字号:", self.overlay_font_spin)
+
+        self.overlay_min_font_spin = QSpinBox()
+        self.overlay_min_font_spin.setRange(6, 30)
+        self.overlay_min_font_spin.setSuffix(" px")
+        self.overlay_min_font_spin.setValue(int(config.get("overlay_min_font_px", 10) or 10))
+        overlay_form.addRow("最小字号:", self.overlay_min_font_spin)
+
+        self.overlay_card_combo = QComboBox()
+        self.overlay_card_combo.addItem("文字大小（推荐，少遮挡）", "text")
+        self.overlay_card_combo.addItem("原文字框（覆盖更完整）", "bbox")
+        card_size = str(config.get("overlay_card_size", "text") or "text")
+        card_index = self.overlay_card_combo.findData(card_size)
+        self.overlay_card_combo.setCurrentIndex(card_index if card_index >= 0 else 0)
+        overlay_form.addRow("卡片:", self.overlay_card_combo)
+
+        self.overlay_font_ref_combo = QComboBox()
+        self.overlay_font_ref_combo.addItem("页面高度（推荐）", "height")
+        self.overlay_font_ref_combo.addItem("页面短边", "short-side")
+        font_ref = str(config.get("overlay_font_reference", "height") or "height")
+        ref_index = self.overlay_font_ref_combo.findData(font_ref)
+        self.overlay_font_ref_combo.setCurrentIndex(ref_index if ref_index >= 0 else 0)
+        overlay_form.addRow("字号基准:", self.overlay_font_ref_combo)
+
+        self.long_context_check = QCheckBox("模型支持长上下文（1M）")
+        self.long_context_check.setChecked(bool(config.get("supports_long_context", False)))
+        self.long_context_check.setToolTip("启用后批量翻译会带入更多前页剧情；不会改变图片分辨率和 OCR 方式")
+        overlay_form.addRow("", self.long_context_check)
+
+        overlay_layout.addLayout(overlay_form)
+        overlay_hint = QLabel("字号按页面高度缩放；40px 对应 3057px 高的页面。")
+        overlay_hint.setStyleSheet("color: gray; font-size: 10px;")
+        overlay_layout.addWidget(overlay_hint)
+        layout.addWidget(overlay_group)
+
         # ===== 提示信息 =====
         hint = QLabel("v2.0 纯多模态架构，所有翻译均通过图片+LLM完成")
         hint.setStyleSheet("color: gray; font-size: 10px;")
@@ -665,6 +716,13 @@ class SettingsDialog(QDialog):
         )
         llm_engine.target_lang = self.lang_combo.currentText().strip()
         llm_engine.use_vision = True
+        llm_engine.overlay_enabled = self.overlay_check.isChecked()
+        llm_engine.overlay_font_px = self.overlay_font_spin.value()
+        llm_engine.overlay_font_reference_height = 3057
+        llm_engine.overlay_min_font_px = self.overlay_min_font_spin.value()
+        llm_engine.overlay_card_size = self.overlay_card_combo.currentData()
+        llm_engine.overlay_font_reference = self.overlay_font_ref_combo.currentData()
+        llm_engine.supports_long_context = self.long_context_check.isChecked()
         
         # 保存到当前档案
         llm_engine.save_profile(
@@ -683,6 +741,13 @@ class SettingsDialog(QDialog):
             "prefetch_enabled": self.prefetch_check.isChecked(),
             "prefetch_count": int(self.prefetch_count_combo.currentText()),
             "prefetch_concurrent": int(self.prefetch_concurrent_combo.currentText()),
+            "overlay_enabled": self.overlay_check.isChecked(),
+            "overlay_font_px": self.overlay_font_spin.value(),
+            "overlay_font_reference_height": 3057,
+            "overlay_min_font_px": self.overlay_min_font_spin.value(),
+            "overlay_card_size": self.overlay_card_combo.currentData(),
+            "overlay_font_reference": self.overlay_font_ref_combo.currentData(),
+            "supports_long_context": self.long_context_check.isChecked(),
         })
         
         # 保存成功后结束草稿态（草稿此刻已落盘为正式档案）

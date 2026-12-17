@@ -38,6 +38,10 @@ from PyQt6.QtWidgets import (
     QWidget             # 基础窗口部件
 )
 
+from io import BytesIO
+
+from ui.overlay import render_overlay
+
 # 从QtCore导入核心功能和信号
 from PyQt6.QtCore import (
     Qt,                # 常量定义（如对齐方式、鼠标按钮等）
@@ -114,6 +118,8 @@ class ImageCanvas(QGraphicsView):
         # 图片项和当前图片
         self.pixmap_item = None        # QGraphicsPixmapItem实例
         self.current_pixmap = None     # 当前加载的QPixmap
+        self.overlay_item = None       # 图上译文图层（QGraphicsPixmapItem）
+        self._overlay_visible = True
         
         # 用户变换标记
         # False: 窗口调整大小时自动适应图片
@@ -192,6 +198,7 @@ class ImageCanvas(QGraphicsView):
         7. 居中显示图片
         """
         self.scene.clear()              # 清除场景中所有图形项
+        self.overlay_item = None        # 旧 overlay 已随 scene.clear() 移除
         self.resetTransform()           # 重置所有变换（缩放、旋转等）
         self.has_user_transform = False # 重置用户变换标记
         
@@ -204,6 +211,7 @@ class ImageCanvas(QGraphicsView):
         
         # 创建图片图形项并添加到场景
         self.pixmap_item = QGraphicsPixmapItem(self.current_pixmap)
+        self.pixmap_item.setZValue(0)
         self.scene.addItem(self.pixmap_item)
         
         # 设置场景矩形为图片的边界矩形
@@ -214,7 +222,58 @@ class ImageCanvas(QGraphicsView):
         
         # 居中显示图片
         self.centerOn(self.pixmap_item)
-    
+
+    # ===================== 图上译文图层 =====================
+
+    @staticmethod
+    def _pil_to_pixmap(image) -> QPixmap:
+        """把 Pillow RGBA 图转成 QPixmap。"""
+        buffer = BytesIO()
+        image.save(buffer, format="PNG")
+        pixmap = QPixmap()
+        pixmap.loadFromData(buffer.getvalue())
+        return pixmap
+
+    def set_overlay(self, blocks, settings=None):
+        """设置/清除图上译文图层。
+
+        blocks: [{translation, bbox: [x1,y1,x2,y2] (0..1000), type, ...}, ...]
+        settings: {enabled, font_px, font_reference_height, min_font_px, ...}
+        """
+        if self.overlay_item is not None:
+            self.scene.removeItem(self.overlay_item)
+            self.overlay_item = None
+
+        settings = settings or {}
+        if not self.current_pixmap or not blocks or not settings.get("enabled", True):
+            return
+
+        try:
+            overlay_image = render_overlay(
+                self.current_pixmap.width(),
+                self.current_pixmap.height(),
+                blocks,
+                settings,
+            )
+            overlay_pixmap = self._pil_to_pixmap(overlay_image)
+        except Exception:
+            return
+
+        if overlay_pixmap.isNull():
+            return
+
+        self.overlay_item = QGraphicsPixmapItem(overlay_pixmap)
+        self.overlay_item.setZValue(1)
+        self.overlay_item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        self.overlay_item.setVisible(self._overlay_visible)
+        self.scene.addItem(self.overlay_item)
+
+    def set_overlay_visible(self, visible: bool):
+        """显示/隐藏图上译文图层，不重新渲染。"""
+        self._overlay_visible = bool(visible)
+        if self.overlay_item is not None:
+            self.overlay_item.setVisible(self._overlay_visible)
+
     def show_placeholder(self, text="加载中…"):
         """
         显示占位文字（在异步解码期间展示）
@@ -229,6 +288,7 @@ class ImageCanvas(QGraphicsView):
         self.has_user_transform = False
         self.current_pixmap = None
         self.pixmap_item = None
+        self.overlay_item = None
         self._current_image_path = None
         
         # 创建居中文本项

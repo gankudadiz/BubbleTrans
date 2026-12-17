@@ -8,5 +8,13 @@
     }
   },
   "target_lang": "简体中文",
-  "successful_models": []
+  "successful_models": [],
+  "overlay_enabled": true,
+  "overlay_font_px": 40,
+  "overlay_font_reference_height": 3057,
+  "overlay_min_font_px": 10,
+  "overlay_card_size": "text",
+  "overlay_font_reference": "height",
+  "supports_long_context": false,
+  "vision_max_side": 2400
 }

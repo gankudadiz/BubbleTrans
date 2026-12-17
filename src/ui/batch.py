@@ -15,6 +15,8 @@ import logging
 from PyQt6.QtCore import QObject, pyqtSignal, QThread
 from PyQt6.QtWidgets import QApplication
 
+from utils.config import load_config
+
 _logger = logging.getLogger("BubbleTrans")
 
 CHUNK_SIZE = 5   # 每块页数
@@ -89,8 +91,12 @@ class BatchTranslationManager(QObject):
             if self._context_engine:
                 try:
                     folder = os.path.dirname(chunk_paths[0])
+                    long_context = bool(load_config().get("supports_long_context", False))
                     context = self._context_engine.build_context(
-                        folder, chunk_start_page, window_size=5
+                        folder,
+                        chunk_start_page,
+                        window_size=20 if long_context else 5,
+                        max_chars=4000 if long_context else 800,
                     )
                 except Exception:
                     pass
