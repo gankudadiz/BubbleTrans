@@ -1,4 +1,4 @@
-# BubbleTrans v3.3.0
+# BubbleTrans v3.4.0
 
 漫画气泡翻译器，基于多模态大模型。识别 + 翻译 + 剧情总结，一次搞定。
 
@@ -42,7 +42,7 @@ A comic speech-bubble translator powered by multimodal LLMs — text recognition
 ### 体验
 
 - 左右方向键翻页 · 右键拖拽平移 · 滚轮缩放
-- **压缩包直读**：直接打开 `.cbz` / `.zip` / `.cbr`，解压一次后自动缓存，重开秒进
+- **压缩包直读**：直接打开 `.cbz` / `.zip` / `.cbr`，支持压缩包内顶层/多级图片目录；解压一次后自动缓存，重开秒进。遇到不支持的格式或损坏压缩包会明确弹窗并拒绝打开，不会破坏当前阅读
 - **预翻译**：翻页时后台预取后续页（页数与并发可调），翻到即读
 - **翻译缓存**：结果存本地 SQLite，重复打开同一页不再消耗 Token
 - **存储与缓存管理**：设置中查看图片缓存 / 翻译记录占用，并一键清理
@@ -69,7 +69,7 @@ A comic speech-bubble translator powered by multimodal LLMs — text recognition
 ### Quality of Life
 
 - Arrow keys to flip pages · right-drag to pan · scroll to zoom
-- **Read archives directly**: Open `.cbz` / `.zip` / `.cbr` — extracted once, cached, instant on reopen
+- **Read archives directly**: Open `.cbz` / `.zip` / `.cbr` — supports images nested in top-level or deeper folders; extracted once, cached, instant on reopen. Unsupported formats or corrupt archives are rejected with a clear popup without disturbing the current reading session
 - **Prefetch**: Background-translate the next pages on page turn (page count and concurrency configurable)
 - **Translation cache**: Results stored in a local SQLite DB — reopening a page costs no tokens
 - **Storage management**: Inspect and clear image cache / translation records from Settings
