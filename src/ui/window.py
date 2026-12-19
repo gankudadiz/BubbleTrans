@@ -958,26 +958,22 @@ class MainWindow(QMainWindow):
 
     def _on_image_cached(self, image_path, pixmap):
         """图片异步解码完成 → 判断是否仍为当前页 → 渲染"""
-        current_item = self.file_browser.file_list.currentItem()
-        if current_item:
-            current_path = os.path.join(self.file_browser.current_folder, current_item.text())
-            if image_path == current_path:
-                self.canvas.load_image(image_path, pixmap=pixmap)
-                self._refresh_panel_for(image_path)
-                self._apply_overlay()
-                self.status_bar.showMessage(self._file_status_message("已加载", image_path))
-                self._update_page_info()
-                self._prefetch_adjacent()
-                self._trigger_auto_prefetch()
+        current_path = self.file_browser.current_file_path()
+        if current_path and image_path == current_path:
+            self.canvas.load_image(image_path, pixmap=pixmap)
+            self._refresh_panel_for(image_path)
+            self._apply_overlay()
+            self.status_bar.showMessage(self._file_status_message("已加载", image_path))
+            self._update_page_info()
+            self._prefetch_adjacent()
+            self._trigger_auto_prefetch()
 
     def _on_image_cache_error(self, image_path, error_msg):
         """图片异步解码失败 → 判断是否仍为当前页 → 提示"""
-        current_item = self.file_browser.file_list.currentItem()
-        if current_item:
-            current_path = os.path.join(self.file_browser.current_folder, current_item.text())
-            if image_path == current_path:
-                self.canvas.show_placeholder(f"加载失败: {error_msg}")
-                self.status_bar.showMessage(f"错误: {error_msg}")
+        current_path = self.file_browser.current_file_path()
+        if current_path and image_path == current_path:
+            self.canvas.show_placeholder(f"加载失败: {error_msg}")
+            self.status_bar.showMessage(f"错误: {error_msg}")
 
     def _prefetch_adjacent(self):
         """计算相邻页路径，交给 ImageCacheManager 后台预加载"""
@@ -988,8 +984,9 @@ class MainWindow(QMainWindow):
         for offset in range(1, self.image_cache.prefetch_range + 1):
             for idx in (self.current_file_index + offset, self.current_file_index - offset):
                 if 0 <= idx < total:
-                    paths.append(os.path.join(self.file_browser.current_folder,
-                                              self.file_browser.file_list.item(idx).text()))
+                    path = self.file_browser.file_path_at(idx)
+                    if path:
+                        paths.append(path)
         if paths:
             self.image_cache.prefetch(paths)
 
@@ -1225,9 +1222,9 @@ class MainWindow(QMainWindow):
             return
         paths = []
         for i in range(start, end):
-            item = self.file_browser.file_list.item(i)
-            if item:
-                paths.append(os.path.join(self.file_browser.current_folder, item.text()))
+            path = self.file_browser.file_path_at(i)
+            if path:
+                paths.append(path)
         if paths:
             self.prefetch_manager.enqueue(paths)
             self.status_bar.showMessage(f"📦 预翻译: 已加入 {len(paths)} 页")

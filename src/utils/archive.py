@@ -39,6 +39,9 @@ _logger = logging.getLogger("BubbleTrans")
 # 支持的压缩包后缀（小写）
 ARCHIVE_EXTS = ('.cbz', '.zip', '.cbr')
 
+# 面向用户的格式说明
+SUPPORTED_ARCHIVE_LABEL = ".cbz / .zip / .cbr"
+
 # 图片文件后缀（小写）
 IMAGE_EXTS = ('.jpg', '.jpeg', '.png', '.webp', '.bmp')
 
@@ -73,6 +76,58 @@ def _get_7z_path() -> str:
     return os.path.join(_project_root, "bin", "7z.exe")
 
 
+def _list_cached_images(cache_dir: str) -> list:
+    """
+    递归列出缓存目录中的图片，返回相对路径列表（统一使用 / 分隔）。
+
+    压缩包解压时保留内部目录结构（例如 CBZ 常见的“顶层文件夹”），
+    因此缓存复用与文件列表都必须递归扫描，不能只看 cache_dir 顶层。
+    """
+    images = []
+    if not os.path.isdir(cache_dir):
+        return images
+
+    for root, dirs, files in os.walk(cache_dir):
+        # 跳过 macOS 资源叉目录
+        dirs[:] = [d for d in dirs if d != '__MACOSX']
+        for f in files:
+            if f.startswith('.DS_Store'):
+                continue
+            if os.path.splitext(f)[1].lower() not in IMAGE_EXTS:
+                continue
+            full_path = os.path.join(root, f)
+            if not os.path.isfile(full_path):
+                continue
+            rel = os.path.relpath(full_path, cache_dir).replace(os.sep, '/')
+            images.append(rel)
+
+    images.sort()
+    return images
+
+
+def _zip_image_names(zf: zipfile.ZipFile) -> list:
+    """从 ZIP 成员名中筛出图片（跳过目录、__MACOSX 与 .DS_Store），按路径排序。"""
+    names = []
+    for name in zf.namelist():
+        norm = name.replace('\\', '/')
+        if norm.endswith('/'):
+            continue
+
+        parts = norm.split('/')
+        if '__MACOSX' in parts:
+            continue
+
+        base = parts[-1]
+        if base.startswith('.DS_Store'):
+            continue
+
+        if os.path.splitext(base)[1].lower() in IMAGE_EXTS:
+            names.append(name)
+
+    names.sort(key=lambda n: n.replace('\\', '/'))
+    return names
+
+
 # ============================================================================
 # 压缩包检测
 # ============================================================================
@@ -105,6 +160,50 @@ def is_archive(path: str) -> bool:
     return False
 
 
+def validate_archive(path: str) -> tuple:
+    """
+    打开压缩包前的统一校验。
+
+    参数:
+        path: 压缩包文件路径
+
+    返回:
+        tuple: (ok, error_message)
+            - ok 为 True 时 error_message 为空字符串
+            - ok 为 False 时 error_message 是可直接展示给用户的说明
+    """
+    if not os.path.exists(path):
+        return False, f"文件不存在：{os.path.basename(path) or path}"
+    if not os.path.isfile(path):
+        return False, "目标不是文件。"
+
+    ext = os.path.splitext(path)[1].lower()
+    if ext not in ARCHIVE_EXTS:
+        return False, (
+            f"不支持的文件格式：{ext or '(无后缀)'}\n\n"
+            f"当前仅支持 {SUPPORTED_ARCHIVE_LABEL} 漫画压缩包，或打开图片文件夹。"
+        )
+
+    if ext in ('.cbz', '.zip'):
+        if not zipfile.is_zipfile(path):
+            return False, (
+                "不是有效的 ZIP/CBZ 压缩包。\n\n"
+                "文件可能已损坏，或后缀与实际格式不符。"
+            )
+        try:
+            with zipfile.ZipFile(path, 'r') as zf:
+                if not _zip_image_names(zf):
+                    return False, "压缩包中没有可识别的图片（支持 JPG / PNG / WebP / BMP）。"
+        except (zipfile.BadZipFile, OSError) as e:
+            return False, f"读取压缩包失败：{e}"
+        return True, ""
+
+    # .cbr：RAR 内容由 7z 引擎校验，这里先确认引擎存在
+    if not os.path.exists(_get_7z_path()):
+        return False, "CBR 支持依赖 bin/7z.exe，但该文件不存在。"
+    return True, ""
+
+
 # ============================================================================
 # 统一解压入口
 # ============================================================================
@@ -133,15 +232,10 @@ def extract_to_temp(archive_path: str) -> tuple:
     """
     ext = os.path.splitext(archive_path)[1].lower()
 
-    # 复用检查：缓存目录已有图片则跳过解压，直接返回
+    # 复用检查：缓存目录已有图片（含嵌套目录）则跳过解压，直接返回
     cache_dir = _get_archive_cache_dir(archive_path)
     if os.path.isdir(cache_dir):
-        existing = sorted([
-            f for f in os.listdir(cache_dir)
-            if os.path.splitext(f)[1].lower() in IMAGE_EXTS
-            and os.path.isfile(os.path.join(cache_dir, f))
-            and not f.startswith('.DS_Store')
-        ])
+        existing = _list_cached_images(cache_dir)
         if existing:
             _logger.info(f"缓存目录复用，跳过解压: {os.path.basename(archive_path)} ({len(existing)} 张)")
             try:
@@ -176,38 +270,27 @@ def _extract_zip(archive_path: str) -> tuple:
     if not zipfile.is_zipfile(archive_path):
         raise ValueError(f"不是有效的压缩包文件: {os.path.basename(archive_path)}")
 
-    with zipfile.ZipFile(archive_path, 'r') as zf:
-        all_names = zf.namelist()
+    cache_dir = _get_archive_cache_dir(archive_path)
+    # 若目录已存在但不包含有效图片（被 extract_to_temp 复用检查过滤），
+    # 说明目录残留或不完整 → 清理后重建；正常复用已在入口处处理
+    if os.path.isdir(cache_dir):
+        shutil.rmtree(cache_dir, ignore_errors=True)
+    os.makedirs(cache_dir, exist_ok=True)
 
-        # 过滤：仅保留图片文件，排除垃圾
-        image_files = []
-        for name in all_names:
-            if name.endswith('/'):
-                continue
-            if '/__MACOSX/' in name or name.startswith('__MACOSX/'):
-                continue
-            if os.path.basename(name).startswith('.DS_Store'):
-                continue
+    try:
+        with zipfile.ZipFile(archive_path, 'r') as zf:
+            image_files = _zip_image_names(zf)
 
-            _, ext = os.path.splitext(name)
-            if ext.lower() in IMAGE_EXTS:
-                image_files.append(name)
+            if not image_files:
+                raise ValueError(f"压缩包中未找到图片: {os.path.basename(archive_path)}")
 
-        image_files.sort()
-
-        if not image_files:
-            raise ValueError(f"压缩包中未找到图片: {os.path.basename(archive_path)}")
-
-        cache_dir = _get_archive_cache_dir(archive_path)
-        # 若目录已存在但不包含有效图片（被 extract_to_temp 复用检查过滤），
-        # 说明目录残留或不完整 → 清理后重建；正常复用已在入口处处理
-        if os.path.isdir(cache_dir):
-            shutil.rmtree(cache_dir, ignore_errors=True)
-        os.makedirs(cache_dir, exist_ok=True)
-
-        for name in image_files:
-            zf.extract(name, cache_dir)
-            _restore_zip_mtime(zf, name, cache_dir)
+            for name in image_files:
+                zf.extract(name, cache_dir)
+                _restore_zip_mtime(zf, name, cache_dir)
+    except Exception:
+        # 解压中途失败不能留下半套图片，否则下一次会被缓存复用误判为有效
+        shutil.rmtree(cache_dir, ignore_errors=True)
+        raise
 
     return cache_dir, image_files
 
