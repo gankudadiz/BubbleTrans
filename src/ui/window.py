@@ -55,6 +55,7 @@ from PyQt6.QtGui import (
     QAction,           # 动作（可绑定到工具栏按钮）
     QIcon,             # 图标
     QPixmap,           # 图片对象，用于显示图像
+    QColor,            # 颜色（竖屏画布背景）
     QKeySequence,      # 快捷键序列（QShortcut 绑定用）
     QShortcut,         # 快捷键绑定（Ctrl+F / Esc）
 )
@@ -65,6 +66,7 @@ from PyQt6.QtCore import (
     pyqtSignal,        # 信号定义（线程间通信）
     QTimer,            # 定时器（按钮动画）
     QPropertyAnimation,# 属性动画（骨架屏脉冲）
+    QEvent,            # 窗口状态/事件类型
 )
 
 # ============================================================================
@@ -100,10 +102,14 @@ from ui.image_cache import ImageCacheManager
 from engine.translation_controller import TranslationController
 from ui.file_browser import FileBrowser
 from ui.batch import BatchTranslationManager
+from ui.page_wheel import PageWheelPopup
+from ui.screen_mode import should_use_portrait_mode
 
 # 批量翻译耗时提示参数
 BATCH_TIME_THRESHOLD = 15       # 超过此页数弹出耗时提示
 PAGE_AVG_TIME_SEC = 8           # 单页平均耗时（秒，含 API 往返）
+PORTRAIT_TOPBAR_HEIGHT = 48     # 竖屏常驻顶部栏高度
+PORTRAIT_OVERLAY_MARGIN = 16    # 竖屏悬浮控件与画布边缘的间距
 
 # ============================================================================
 # 右侧面板「对照」视图渲染（纯函数，便于单元验证）
@@ -403,6 +409,17 @@ class MainWindow(QMainWindow):
         # 骨架屏脉冲动画
         self._skeleton_pulse = None
 
+        # === 竖屏模式 / 屏幕方向跟踪 ===
+        self._portrait_mode = False
+        self._portrait_mode_applied = False
+        self._batch_active = False
+        self._tracked_screen = None
+        self._screen_tracking_ready = False
+        self._reader_mode_timer = QTimer(self)
+        self._reader_mode_timer.setSingleShot(True)
+        self._reader_mode_timer.setInterval(150)
+        self._reader_mode_timer.timeout.connect(self._apply_reader_mode)
+
         # 初始化UI
         self.init_ui()
 
@@ -425,8 +442,9 @@ class MainWindow(QMainWindow):
         3. 状态栏
         """
         # ===== 工具栏 =====
-        toolbar = QToolBar()
-        self.addToolBar(toolbar)
+        self.toolbar = QToolBar()
+        self.addToolBar(self.toolbar)
+        toolbar = self.toolbar
 
         # "快捷键"说明按钮
         shortcuts_action = QAction("Shortcuts", self)
@@ -450,11 +468,15 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(self.overlay_toggle)
 
         # ===== 主布局 =====
-        central_widget = QWidget()
-        self.setCentralWidget(central_widget)
-        main_layout = QHBoxLayout(central_widget)
+        self.central_widget = QWidget()
+        self.setCentralWidget(self.central_widget)
+        main_layout = QHBoxLayout(self.central_widget)
+        self.main_layout = main_layout
+        self._landscape_margins = main_layout.contentsMargins()
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter = splitter
+        self._landscape_splitter_handle_width = splitter.handleWidth()
         main_layout.addWidget(splitter)
 
         # --- 1. 左侧面板（FileBrowser 替代）---
@@ -462,6 +484,7 @@ class MainWindow(QMainWindow):
         
         # --- 2. 图片画布（中间，自适应扩展）---
         self.canvas = ImageCanvas()
+        self._landscape_canvas_background = self.canvas.backgroundBrush()
         self.canvas.region_selected.connect(self.handle_region_selected)  # 框选完成时触发
         self.canvas.nav_prev.connect(self._nav_prev_page)                 # ← 前翻页
         self.canvas.nav_next.connect(self._nav_next_page)                 # → 后翻页
@@ -469,6 +492,7 @@ class MainWindow(QMainWindow):
         
         # --- 3. 翻译面板（右侧，固定宽度300px）---
         right_panel = QWidget()
+        self.right_panel = right_panel
         right_panel.setFixedWidth(300)
         right_layout = QVBoxLayout(right_panel)
         
@@ -733,6 +757,577 @@ class MainWindow(QMainWindow):
         shortcut_hint_label = QLabel("← → 翻页 | 右键框选 | 滚轮缩放")
         shortcut_hint_label.setStyleSheet("color: #777; font-size: 11px; padding-right: 8px;")
         self.status_bar.addPermanentWidget(shortcut_hint_label)
+
+        # 竖屏专用控件（默认隐藏，横屏布局保持原样）
+        self._build_portrait_ui()
+
+    # ===================== 竖屏模式 UI =====================
+
+    def _build_portrait_ui(self):
+        """创建竖屏专用控件；横屏时全部隐藏，不改变原三栏布局。"""
+        self._build_portrait_topbar()
+        self._build_portrait_overlays()
+        self.portrait_topbar.hide()
+        self.portrait_page_pill.hide()
+        self.portrait_details_chip.hide()
+        self.portrait_wheel_popup.hide()
+        self.portrait_sheet.hide()
+        self.portrait_batch_progress.hide()
+        self._update_portrait_bilingual_view()
+        self._update_portrait_details_entry()
+
+    def _build_portrait_topbar(self):
+        """竖屏常驻顶部栏：文件、预翻译、清除缓存、快捷键、图上译文、设置及翻译入口。"""
+        bar = QWidget(self.central_widget)
+        bar.setObjectName("portraitTopBar")
+        bar.setFixedHeight(PORTRAIT_TOPBAR_HEIGHT)
+        self.portrait_topbar = bar
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(8, 4, 8, 4)
+        layout.setSpacing(6)
+
+        file_menu = QMenu(bar)
+        file_menu.addAction("打开文件夹", self.file_browser._open_folder)
+        file_menu.addAction("打开压缩包", self.file_browser._open_archive)
+        history_menu = file_menu.addMenu("历史")
+        history_menu.aboutToShow.connect(
+            lambda menu=history_menu: self._populate_portrait_history_menu(menu)
+        )
+        self.portrait_file_menu = file_menu
+
+        self.portrait_file_btn = QToolButton(bar)
+        self.portrait_file_btn.setText("文件")
+        self.portrait_file_btn.setToolTip("打开文件夹 / 压缩包 / 最近记录")
+        self.portrait_file_btn.setMenu(file_menu)
+        self.portrait_file_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        layout.addWidget(self.portrait_file_btn)
+
+        prefetch_menu = QMenu(bar)
+        for n in (1, 3, 5):
+            action = prefetch_menu.addAction(f"下 {n} 页")
+            action.setData(n)
+            action.triggered.connect(
+                lambda checked=False, count=n: self._manual_prefetch(count)
+            )
+        self.portrait_prefetch_menu = prefetch_menu
+        self.portrait_prefetch_btn = QToolButton(bar)
+        self.portrait_prefetch_btn.setText("预翻译")
+        self.portrait_prefetch_btn.setToolTip("预翻译后续页面")
+        self.portrait_prefetch_btn.setMenu(prefetch_menu)
+        self.portrait_prefetch_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        layout.addWidget(self.portrait_prefetch_btn)
+
+        clear_menu = QMenu(bar)
+        clear_menu.addAction("清除当前页缓存", self._clear_current_page_cache)
+        clear_menu.addAction("清除全部缓存", self._clear_translation_cache)
+        self.portrait_clear_cache_menu = clear_menu
+        self.portrait_clear_cache_btn = QToolButton(bar)
+        self.portrait_clear_cache_btn.setText("清除缓存")
+        self.portrait_clear_cache_btn.setToolTip("清除当前页或全部翻译缓存")
+        self.portrait_clear_cache_btn.setMenu(clear_menu)
+        self.portrait_clear_cache_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        layout.addWidget(self.portrait_clear_cache_btn)
+
+        self.portrait_shortcuts_btn = QPushButton("快捷键", bar)
+        self.portrait_shortcuts_btn.setToolTip("查看快捷键说明")
+        self.portrait_shortcuts_btn.clicked.connect(self._show_shortcut_overlay)
+        layout.addWidget(self.portrait_shortcuts_btn)
+
+        layout.addStretch(1)
+
+        self.portrait_overlay_toggle = OverlayToggleButton(
+            "图上译文",
+            checked=bool(load_config().get("overlay_enabled", True)),
+            parent=bar,
+        )
+        self.portrait_overlay_toggle.setToolTip(
+            "仅控制遮罩显示；翻译始终会生成位置，重新开启无需重新翻译"
+        )
+        self.portrait_overlay_toggle.toggled.connect(self._on_overlay_toggled)
+        layout.addWidget(self.portrait_overlay_toggle)
+
+        self.portrait_settings_btn = QPushButton("设置", bar)
+        self.portrait_settings_btn.clicked.connect(self.open_settings)
+        layout.addWidget(self.portrait_settings_btn)
+
+        self.portrait_translate_page_btn = QPushButton("翻译当前页", bar)
+        self.portrait_translate_page_btn.setToolTip("翻译当前页 (F5)")
+        self.portrait_translate_page_btn.clicked.connect(self.translate_current_page)
+        layout.addWidget(self.portrait_translate_page_btn)
+
+        self.portrait_region_btn = QPushButton("框选翻译", bar)
+        self.portrait_region_btn.setToolTip("在漫画上按住鼠标右键拖拽框选区域")
+        self.portrait_region_btn.clicked.connect(self._show_region_selection_hint)
+        layout.addWidget(self.portrait_region_btn)
+
+        self.portrait_batch_btn = QPushButton("批量翻译", bar)
+        self.portrait_batch_btn.setObjectName("portraitBatchBtn")
+        self.portrait_batch_btn.setToolTip("选择页码范围进行批量翻译")
+        self.portrait_batch_btn.clicked.connect(self._show_batch_dialog)
+        layout.addWidget(self.portrait_batch_btn)
+
+        bar.setStyleSheet(
+            "QWidget#portraitTopBar { background-color: #131b1d;"
+            " border-bottom: 1px solid #2c3c3e; }"
+            "QWidget#portraitTopBar QPushButton { color: #e2efea;"
+            " background-color: #1a2527; border: 1px solid #33494c;"
+            " border-radius: 4px; padding: 4px 10px; min-height: 22px;"
+            " font-size: 13px; }"
+            "QWidget#portraitTopBar QToolButton { color: #e2efea;"
+            " background-color: #1a2527; border: 1px solid #33494c;"
+            " border-radius: 4px; padding: 4px 18px 4px 10px;"
+            " min-height: 22px; max-height: 28px; font-size: 13px; }"
+            "QWidget#portraitTopBar QPushButton:hover,"
+            "QWidget#portraitTopBar QToolButton:hover {"
+            " border-color: #2dd4bf; background-color: #223033; }"
+            "QWidget#portraitTopBar QPushButton:disabled,"
+            "QWidget#portraitTopBar QToolButton:disabled {"
+            " color: #63716d; background-color: #172022;"
+            " border-color: #283537; }"
+            "QWidget#portraitTopBar QPushButton#portraitBatchBtn {"
+            " background-color: #1f7a6a; border-color: #5ae0cd;"
+            " color: #f1fffb; font-weight: 700; }"
+            "QWidget#portraitTopBar QToolButton::menu-indicator {"
+            " subcontrol-position: right center; subcontrol-origin: padding;"
+            " right: 3px; width: 8px; height: 8px; }"
+        )
+        # QSS 会先给 QToolButton 一个较大的最小高度；在样式设置之后再固定高度。
+        for button in (
+            self.portrait_file_btn,
+            self.portrait_prefetch_btn,
+            self.portrait_clear_cache_btn,
+        ):
+            button.setFixedHeight(38)
+
+    def _populate_portrait_history_menu(self, menu):
+        """竖屏顶部“文件 → 历史”子菜单。"""
+        menu.clear()
+        recent = load_config().get("recent_folders", [])
+        if not recent:
+            empty_action = menu.addAction("（无最近记录）")
+            empty_action.setEnabled(False)
+        else:
+            for path in recent:
+                action = menu.addAction(self.file_browser._truncate_path(path))
+                action.setToolTip(path)
+                action.triggered.connect(
+                    lambda checked=False, p=path: self.file_browser._open_recent(p)
+                )
+        menu.addSeparator()
+        clear_action = menu.addAction("清除历史")
+        clear_action.triggered.connect(self.file_browser._clear_recent)
+
+    def _build_portrait_overlays(self):
+        """右下页码、翻译后的对照入口、右侧小浮窗、底部对照抽屉与批量进度。"""
+        self.portrait_page_pill = QPushButton("0 / 0", self.central_widget)
+        self.portrait_page_pill.setObjectName("portraitPagePill")
+        self.portrait_page_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.portrait_page_pill.setToolTip("点击选择页码")
+        self.portrait_page_pill.setFixedHeight(34)
+        self.portrait_page_pill.setMinimumWidth(88)
+        self.portrait_page_pill.setStyleSheet(
+            "QPushButton { color: #cfe4de; background-color: rgba(18, 28, 29, 235);"
+            " border: 1px solid #365154; border-radius: 17px;"
+            " padding: 4px 12px; font-size: 14px; }"
+            "QPushButton:hover { border-color: #2dd4bf; color: #f1fffb; }"
+        )
+        self.portrait_page_pill.clicked.connect(self._toggle_portrait_page_wheel)
+        self.portrait_page_pill.hide()
+
+        self.portrait_details_chip = QPushButton("对照  ⌃", self.central_widget)
+        self.portrait_details_chip.setObjectName("portraitDetailsChip")
+        self.portrait_details_chip.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.portrait_details_chip.setToolTip("打开译文与原文对照")
+        self.portrait_details_chip.setFixedHeight(34)
+        self.portrait_details_chip.setStyleSheet(
+            "QPushButton { color: #c9fff5; background-color: rgba(22, 45, 42, 235);"
+            " border: 1px solid #3f8b80; border-radius: 17px;"
+            " padding: 4px 12px; font-size: 13px; }"
+            "QPushButton:hover { border-color: #5ae0cd; color: #ffffff; }"
+        )
+        self.portrait_details_chip.clicked.connect(self._toggle_portrait_details_sheet)
+        self.portrait_details_chip.hide()
+
+        self.portrait_wheel_popup = PageWheelPopup(self.central_widget)
+        self.portrait_wheel_popup.page_committed.connect(self._on_portrait_page_committed)
+        self.portrait_wheel_popup.hide()
+
+        self.portrait_sheet = QFrame(self.central_widget)
+        self.portrait_sheet.setObjectName("portraitDetailsSheet")
+        self.portrait_sheet.setStyleSheet(
+            "QFrame#portraitDetailsSheet { background-color: #0e1516;"
+            " border-top: 1px solid #3a585a; border-top-left-radius: 16px;"
+            " border-top-right-radius: 16px; }"
+            "QTextEdit#portraitBilingualEdit { background-color: transparent;"
+            " border: none; color: #d8eae4; font-size: 13px; }"
+        )
+        sheet_layout = QVBoxLayout(self.portrait_sheet)
+        sheet_layout.setContentsMargins(14, 8, 14, 12)
+        sheet_layout.setSpacing(6)
+        handle = QFrame(self.portrait_sheet)
+        handle.setFixedSize(36, 4)
+        handle.setStyleSheet("background-color: #5b7370; border-radius: 2px;")
+        sheet_layout.addWidget(handle, 0, Qt.AlignmentFlag.AlignHCenter)
+        sheet_header = QHBoxLayout()
+        sheet_title = QLabel("对照", self.portrait_sheet)
+        sheet_title.setStyleSheet("color: #c9fff5; font-size: 14px; font-weight: 700;")
+        sheet_header.addWidget(sheet_title)
+        sheet_header.addStretch(1)
+        close_btn = QPushButton("×", self.portrait_sheet)
+        close_btn.setFixedSize(28, 28)
+        close_btn.setToolTip("收起对照")
+        close_btn.setStyleSheet(
+            "QPushButton { color: #8da29d; background: transparent; border: none;"
+            " font-size: 18px; } QPushButton:hover { color: #ffffff; }"
+        )
+        close_btn.clicked.connect(self._hide_portrait_details_sheet)
+        sheet_header.addWidget(close_btn)
+        sheet_layout.addLayout(sheet_header)
+        self.portrait_bilingual_edit = QTextEdit(self.portrait_sheet)
+        self.portrait_bilingual_edit.setObjectName("portraitBilingualEdit")
+        self.portrait_bilingual_edit.setReadOnly(True)
+        self.portrait_bilingual_edit.setPlaceholderText("翻译后在这里查看译文与原文对照")
+        self.portrait_bilingual_edit.setFrameShape(QFrame.Shape.NoFrame)
+        sheet_layout.addWidget(self.portrait_bilingual_edit, 1)
+        self.portrait_sheet.hide()
+
+        self.portrait_batch_progress = QFrame(self.central_widget)
+        self.portrait_batch_progress.setObjectName("portraitBatchProgress")
+        self.portrait_batch_progress.setStyleSheet(
+            "QFrame#portraitBatchProgress { background-color: rgba(15, 22, 23, 235);"
+            " border: 1px solid #3a5557; border-radius: 10px; }"
+            "QFrame#portraitBatchProgress QLabel { color: #cfe4de; font-size: 12px; }"
+            "QFrame#portraitBatchProgress QPushButton { color: #e2efea;"
+            " background-color: #1a2527; border: 1px solid #33494c;"
+            " border-radius: 4px; padding: 3px 8px; }"
+            "QFrame#portraitBatchProgress QPushButton:hover { border-color: #2dd4bf; }"
+        )
+        batch_layout = QHBoxLayout(self.portrait_batch_progress)
+        batch_layout.setContentsMargins(10, 6, 10, 6)
+        batch_layout.setSpacing(8)
+        batch_layout.addWidget(QLabel("批量翻译", self.portrait_batch_progress))
+        self.portrait_batch_progress_bar = QProgressBar(self.portrait_batch_progress)
+        self.portrait_batch_progress_bar.setTextVisible(False)
+        self.portrait_batch_progress_bar.setFixedHeight(6)
+        batch_layout.addWidget(self.portrait_batch_progress_bar, 1)
+        self.portrait_batch_progress_label = QLabel("", self.portrait_batch_progress)
+        batch_layout.addWidget(self.portrait_batch_progress_label)
+        self.portrait_batch_pause_btn = QPushButton("暂停", self.portrait_batch_progress)
+        self.portrait_batch_pause_btn.clicked.connect(self._on_batch_pause_resume)
+        batch_layout.addWidget(self.portrait_batch_pause_btn)
+        self.portrait_batch_cancel_btn = QPushButton("取消", self.portrait_batch_progress)
+        self.portrait_batch_cancel_btn.clicked.connect(self._on_batch_cancel)
+        batch_layout.addWidget(self.portrait_batch_cancel_btn)
+        self.portrait_batch_progress.hide()
+
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+
+    def _layout_portrait_overlays(self):
+        """根据画布实际矩形摆放竖屏悬浮控件。"""
+        if not hasattr(self, "central_widget") or not hasattr(self, "canvas"):
+            return
+        self.portrait_topbar.setGeometry(
+            0, 0, self.central_widget.width(), PORTRAIT_TOPBAR_HEIGHT
+        )
+        if not getattr(self, "_portrait_mode", False):
+            return
+
+        top_left = self.canvas.mapTo(self.central_widget, self.canvas.rect().topLeft())
+        cx, cy = top_left.x(), top_left.y()
+        cw, ch = self.canvas.width(), self.canvas.height()
+        if cw <= 0 or ch <= 0:
+            return
+
+        self.portrait_page_pill.adjustSize()
+        pill_w = max(self.portrait_page_pill.sizeHint().width(), 88)
+        pill_h = self.portrait_page_pill.height()
+        self.portrait_page_pill.setGeometry(
+            cx + cw - pill_w - PORTRAIT_OVERLAY_MARGIN,
+            cy + ch - pill_h - PORTRAIT_OVERLAY_MARGIN,
+            pill_w,
+            pill_h,
+        )
+
+        self.portrait_details_chip.adjustSize()
+        chip_w = max(self.portrait_details_chip.sizeHint().width(), 76)
+        chip_h = self.portrait_details_chip.height()
+        self.portrait_details_chip.setGeometry(
+            cx + PORTRAIT_OVERLAY_MARGIN,
+            cy + ch - chip_h - PORTRAIT_OVERLAY_MARGIN,
+            chip_w,
+            chip_h,
+        )
+
+        wheel_w = self.portrait_wheel_popup.width()
+        wheel_h = self.portrait_wheel_popup.height()
+        self.portrait_wheel_popup.move(
+            cx + cw - wheel_w - 12,
+            cy + (ch - wheel_h) // 2,
+        )
+
+        sheet_h = max(240, int(ch * 0.47))
+        sheet_h = min(sheet_h, max(120, ch - 80))
+        self.portrait_sheet.setGeometry(cx, cy + ch - sheet_h, cw, sheet_h)
+
+        progress_w = max(260, min(600, cw - 32))
+        progress_h = 46
+        self.portrait_batch_progress.setGeometry(
+            cx + (cw - progress_w) // 2,
+            cy + 12,
+            progress_w,
+            progress_h,
+        )
+
+        for widget in (
+            self.portrait_topbar,
+            self.portrait_batch_progress,
+            self.portrait_details_chip,
+            self.portrait_page_pill,
+            self.portrait_wheel_popup,
+            self.portrait_sheet,
+        ):
+            if widget.isVisible():
+                widget.raise_()
+
+    def _toggle_portrait_page_wheel(self):
+        if not self._portrait_mode:
+            return
+        if self.portrait_wheel_popup.isVisible():
+            self.portrait_wheel_popup.close_popup()
+            return
+        total = self.file_browser.files_count()
+        if total <= 0:
+            return
+        self.portrait_wheel_popup.open_at(self.file_browser.current_file_index, total)
+        self.portrait_wheel_popup.raise_()
+
+    def _on_portrait_page_committed(self, index: int):
+        total = self.file_browser.files_count()
+        if not (0 <= index < total):
+            return
+        if index == self.file_browser.current_file_index:
+            return
+        self._jump_to_page(index)
+
+    def _jump_to_page(self, index: int):
+        total = self.file_browser.files_count()
+        if not (0 <= index < total):
+            return
+        self.file_browser.file_list.setCurrentRow(index)
+        path = self.file_browser.current_file_path()
+        if path:
+            self.load_image(path)
+
+    def _update_portrait_bilingual_view(self):
+        if not hasattr(self, "portrait_bilingual_edit"):
+            return
+        if (self.origin_text or "").strip() or (self.translated_text or "").strip():
+            self.portrait_bilingual_edit.setHtml(
+                build_bilingual_html(self.origin_text, self.translated_text)
+            )
+        else:
+            self.portrait_bilingual_edit.clear()
+
+    def _update_portrait_details_entry(self):
+        if not hasattr(self, "portrait_details_chip"):
+            return
+        has_text = bool(
+            (self.origin_text or "").strip() or (self.translated_text or "").strip()
+        )
+        sheet_open = (
+            hasattr(self, "portrait_sheet") and self.portrait_sheet.isVisible()
+        )
+        self.portrait_details_chip.setVisible(
+            bool(self._portrait_mode and has_text and not sheet_open)
+        )
+
+    def _toggle_portrait_details_sheet(self):
+        if not self._portrait_mode:
+            return
+        if self.portrait_sheet.isVisible():
+            self._hide_portrait_details_sheet()
+        else:
+            self._show_portrait_details_sheet()
+
+    def _show_portrait_details_sheet(self):
+        if not self._portrait_mode:
+            return
+        self.portrait_wheel_popup.close_popup()
+        self._update_portrait_bilingual_view()
+        self.portrait_sheet.show()
+        self.portrait_sheet.raise_()
+        self._update_portrait_details_entry()
+
+    def _hide_portrait_details_sheet(self):
+        if hasattr(self, "portrait_sheet"):
+            self.portrait_sheet.hide()
+        self._update_portrait_details_entry()
+
+    def _show_region_selection_hint(self):
+        self.status_bar.showMessage("在漫画上按住鼠标右键拖拽，选择要翻译的区域", 5000)
+        self.canvas.setFocus()
+
+    def eventFilter(self, obj, event):
+        if (
+            event.type() == QEvent.Type.MouseButtonPress
+            and getattr(self, "_portrait_mode", False)
+            and hasattr(self, "portrait_wheel_popup")
+            and self.portrait_wheel_popup.isVisible()
+            and isinstance(obj, QWidget)
+        ):
+            if obj is self.portrait_wheel_popup or self.portrait_wheel_popup.isAncestorOf(obj):
+                return super().eventFilter(obj, event)
+            if obj is self.portrait_page_pill or self.portrait_page_pill.isAncestorOf(obj):
+                return super().eventFilter(obj, event)
+            self.portrait_wheel_popup.close_popup()
+        return super().eventFilter(obj, event)
+
+    # ===================== 屏幕方向 / 窗口最大化跟踪 =====================
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._setup_screen_tracking()
+        self._layout_portrait_overlays()
+        self._schedule_reader_mode_update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._layout_portrait_overlays()
+        self._schedule_reader_mode_update()
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        self._schedule_reader_mode_update()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            self._layout_portrait_overlays()
+            self._schedule_reader_mode_update()
+
+    def _schedule_reader_mode_update(self):
+        timer = getattr(self, "_reader_mode_timer", None)
+        if timer is not None:
+            timer.start()
+
+    def _current_screen(self):
+        handle = self.windowHandle()
+        if handle is not None:
+            screen = handle.screen()
+            if screen is not None:
+                return screen
+        app = QApplication.instance()
+        if app is not None:
+            screen = app.screenAt(self.frameGeometry().center())
+            if screen is not None:
+                return screen
+            return app.primaryScreen()
+        return None
+
+    def _setup_screen_tracking(self):
+        if not getattr(self, "_screen_tracking_ready", False):
+            self._screen_tracking_ready = True
+            handle = self.windowHandle()
+            if handle is not None:
+                try:
+                    handle.screenChanged.connect(self._on_window_screen_changed)
+                except (TypeError, RuntimeError):
+                    pass
+            app = QApplication.instance()
+            if app is not None:
+                try:
+                    app.screenAdded.connect(self._on_available_screens_changed)
+                    app.screenRemoved.connect(self._on_available_screens_changed)
+                except (TypeError, RuntimeError, AttributeError):
+                    pass
+        self._connect_current_screen()
+
+    def _connect_current_screen(self):
+        screen = self._current_screen()
+        old = getattr(self, "_tracked_screen", None)
+        if old is screen:
+            return
+        if old is not None:
+            for signal in (old.orientationChanged, old.geometryChanged):
+                try:
+                    signal.disconnect(self._on_screen_metrics_changed)
+                except (TypeError, RuntimeError):
+                    pass
+        self._tracked_screen = screen
+        if screen is not None:
+            try:
+                screen.orientationChanged.connect(self._on_screen_metrics_changed)
+                screen.geometryChanged.connect(self._on_screen_metrics_changed)
+            except (TypeError, RuntimeError):
+                pass
+
+    def _on_window_screen_changed(self, *args):
+        self._connect_current_screen()
+        self._schedule_reader_mode_update()
+
+    def _on_available_screens_changed(self, *args):
+        self._schedule_reader_mode_update()
+
+    def _on_screen_metrics_changed(self, *args):
+        self._schedule_reader_mode_update()
+
+    def _apply_reader_mode(self):
+        if not hasattr(self, "splitter"):
+            return
+        screen = self._current_screen()
+        use_portrait = should_use_portrait_mode(screen, self.windowState())
+        self._set_portrait_mode(use_portrait)
+
+    def _set_portrait_mode(self, enabled: bool):
+        """在横屏三栏布局与竖屏阅读布局之间切换。"""
+        enabled = bool(enabled)
+        if (
+            enabled == getattr(self, "_portrait_mode", False)
+            and getattr(self, "_portrait_mode_applied", False)
+        ):
+            self._layout_portrait_overlays()
+            self._update_portrait_details_entry()
+            return
+
+        self._portrait_mode = enabled
+        self._portrait_mode_applied = True
+
+        if enabled:
+            # qt-material 的样式在窗口显示后还会再 polish 一次，这里再固定一次高度。
+            for button in (
+                self.portrait_file_btn,
+                self.portrait_prefetch_btn,
+                self.portrait_clear_cache_btn,
+            ):
+                button.setFixedHeight(38)
+
+        self.toolbar.setVisible(not enabled)
+        self.file_browser.setVisible(not enabled)
+        self.right_panel.setVisible(not enabled)
+        self.splitter.setHandleWidth(
+            0 if enabled else self._landscape_splitter_handle_width
+        )
+        if enabled:
+            self.main_layout.setContentsMargins(0, PORTRAIT_TOPBAR_HEIGHT, 0, 0)
+            self.canvas.setBackgroundBrush(QColor("#050707"))
+        else:
+            self.main_layout.setContentsMargins(self._landscape_margins)
+            self.canvas.setBackgroundBrush(self._landscape_canvas_background)
+
+        self.portrait_topbar.setVisible(enabled)
+        self.portrait_wheel_popup.close_popup()
+        self._hide_portrait_details_sheet()
+        self.portrait_batch_progress.setVisible(enabled and self._batch_active)
+        self._layout_portrait_overlays()
+        self._update_page_info()
+        self._update_portrait_bilingual_view()
+        self._update_portrait_details_entry()
+
+        if enabled:
+            self.portrait_topbar.raise_()
+        QTimer.singleShot(0, self._layout_portrait_overlays)
     
     # ===================== 首次启动引导 =====================
     
@@ -870,6 +1465,8 @@ class MainWindow(QMainWindow):
         self._spinner_dots = (self._spinner_dots + 1) % 4
         dots = "." * self._spinner_dots
         self.translate_page_btn.setText(f"翻译中{dots}")
+        if hasattr(self, "portrait_translate_page_btn"):
+            self.portrait_translate_page_btn.setText(f"翻译中{dots}")
 
     def _clear_current_page_cache(self):
         """清除当前页的翻译缓存（无确认，即时清除）"""
@@ -923,6 +1520,9 @@ class MainWindow(QMainWindow):
     
     def load_image(self, file_path: str):
         """加载指定路径的图片（由 file_selected 信号或键盘翻页驱动）"""
+        if self._portrait_mode:
+            self.portrait_wheel_popup.close_popup()
+            self._hide_portrait_details_sheet()
         self.current_file_index = self.file_browser.current_file_index
         # 面板内容始终跟随当前页：先清空，再尝试渲染本页已有缓存
         self._refresh_panel_for(file_path)
@@ -1019,13 +1619,24 @@ class MainWindow(QMainWindow):
     def _update_page_info(self):
         """刷新画布上的页码指示器和按钮可用状态"""
         count = self.file_browser.files_count()
+        current = self.file_browser.current_file_index
+        if hasattr(self, "portrait_page_pill"):
+            self.portrait_page_pill.setText(
+                f"{current + 1 if current >= 0 else 0} / {count}"
+            )
+            self.portrait_page_pill.setVisible(
+                bool(self._portrait_mode and count > 0)
+            )
         if count == 0:
             if hasattr(self, 'prefetch_btn'):
                 self.prefetch_btn.setEnabled(False)
             if hasattr(self, 'batch_btn'):
                 self.batch_btn.setEnabled(False)
+            if hasattr(self, 'portrait_prefetch_btn'):
+                self.portrait_prefetch_btn.setEnabled(False)
+            if hasattr(self, 'portrait_batch_btn'):
+                self.portrait_batch_btn.setEnabled(False)
             return
-        current = self.file_browser.current_file_index
         if current >= 0:
             self.canvas.update_page_indicator(current + 1, count)
         if self.canvas._btn_prev is not None and self.canvas._btn_next is not None:
@@ -1033,8 +1644,12 @@ class MainWindow(QMainWindow):
             self.canvas._btn_next.setEnabled(current < count - 1)
         if hasattr(self, 'prefetch_btn'):
             self.prefetch_btn.setEnabled(count > 1 and current < count - 1)
+        if hasattr(self, 'portrait_prefetch_btn'):
+            self.portrait_prefetch_btn.setEnabled(count > 1 and current < count - 1)
         if hasattr(self, 'batch_btn'):
-            self.batch_btn.setEnabled(count > 0 and not self.batch_progress_frame.isVisible())
+            self.batch_btn.setEnabled(count > 0 and not self._batch_active)
+        if hasattr(self, 'portrait_batch_btn'):
+            self.portrait_batch_btn.setEnabled(count > 0 and not self._batch_active)
 
     # ===================== 设置对话框 =====================
 
@@ -1049,8 +1664,7 @@ class MainWindow(QMainWindow):
                     llm_engine.overlay_enabled = True
                     overlay_enabled = True
             # 设置可能改了字号/开关，立即重绘当前页 overlay
-            if hasattr(self, "overlay_toggle"):
-                self.overlay_toggle.setChecked(overlay_enabled)
+            self._set_overlay_toggles_checked(overlay_enabled)
             self._apply_overlay()
 
     def _overlay_settings(self):
@@ -1088,8 +1702,17 @@ class MainWindow(QMainWindow):
     def _on_overlay_toggled(self, checked: bool):
         if not checked and not self._confirm_disable_overlay():
             # 取消关闭：把滑块恢复为开启，不触发 toggled 信号。
-            self.overlay_toggle.setChecked(True)
+            sync = getattr(self, "_set_overlay_toggles_checked", None)
+            if sync is not None:
+                sync(True)
+            else:
+                self.overlay_toggle.setChecked(True)
             return
+        sync = getattr(self, "_set_overlay_toggles_checked", None)
+        if sync is not None:
+            sync(bool(checked))
+        else:
+            self.overlay_toggle.setChecked(bool(checked))
         save_config({"overlay_enabled": bool(checked)})
         llm_engine.overlay_enabled = bool(checked)
         self._apply_overlay()
@@ -1097,6 +1720,13 @@ class MainWindow(QMainWindow):
             self.status_bar.showMessage(
                 "当前页缓存缺少图上位置，重新翻译本页后可显示遮罩", 6000
             )
+
+    def _set_overlay_toggles_checked(self, checked: bool):
+        """同步横屏工具栏和竖屏顶部栏的两个遮罩开关。"""
+        for name in ("overlay_toggle", "portrait_overlay_toggle"):
+            toggle = getattr(self, name, None)
+            if toggle is not None:
+                toggle.setChecked(bool(checked))
 
     # ===================== 分段切换 =====================
 
@@ -1123,6 +1753,8 @@ class MainWindow(QMainWindow):
             self.shared_text_edit.setHtml(
                 build_bilingual_html(self.origin_text, self.translated_text)
             )
+        self._update_portrait_bilingual_view()
+        self._update_portrait_details_entry()
 
     # ===================== 右侧面板内容刷新 =====================
 
@@ -1181,6 +1813,8 @@ class MainWindow(QMainWindow):
         self.status_bar.showMessage(stage)
 
     def _on_translation_started(self):
+        if self._portrait_mode:
+            self._hide_portrait_details_sheet()
         self.origin_text = ""
         self.translated_text = ""
         self.current_blocks = []
@@ -1235,6 +1869,8 @@ class MainWindow(QMainWindow):
 
     def _set_translating(self, active: bool):
         self.translate_page_btn.setEnabled(not active)
+        if hasattr(self, "portrait_translate_page_btn"):
+            self.portrait_translate_page_btn.setEnabled(not active)
         if active:
             self._spinner_dots = 0
             self._spinner_timer.start(500)
@@ -1243,6 +1879,8 @@ class MainWindow(QMainWindow):
         else:
             self._spinner_timer.stop()
             self.translate_page_btn.setText("翻译当前页")
+            if hasattr(self, "portrait_translate_page_btn"):
+                self.portrait_translate_page_btn.setText("翻译当前页")
             self._show_skeleton(False)
             self._stop_skeleton_pulse()
 
@@ -1262,6 +1900,8 @@ class MainWindow(QMainWindow):
             self.prefetch_manager.enqueue(paths)
             self.status_bar.showMessage(f"📦 预翻译: 已加入 {len(paths)} 页")
             self.prefetch_btn.setText("预翻译中…")
+            if hasattr(self, "portrait_prefetch_btn"):
+                self.portrait_prefetch_btn.setText("预翻译中…")
 
     def _trigger_auto_prefetch(self):
         """自动预翻译触发：读取配置，如开启则调用 resync"""
@@ -1301,12 +1941,14 @@ class MainWindow(QMainWindow):
         """预翻译全部完成 → 状态栏提示 + 按钮恢复"""
         self.status_bar.showMessage("📦 预翻译完成，已缓存", 3000)
         self.prefetch_btn.setText("预翻译")
+        if hasattr(self, "portrait_prefetch_btn"):
+            self.portrait_prefetch_btn.setText("预翻译")
 
     # ===================== 批量翻译 =====================
 
     def _show_batch_dialog(self):
         """弹出批量翻译范围选择对话框"""
-        if self.batch_progress_frame.isVisible():
+        if self._batch_active:
             self.status_bar.showMessage("批量翻译正在进行中", 3000)
             return
 
@@ -1424,25 +2066,41 @@ class MainWindow(QMainWindow):
 
     def _show_batch_progress(self):
         """显示批量翻译进度 UI"""
+        self._batch_active = True
         self.batch_progress_bar.setValue(0)
         self.batch_progress_bar.setMaximum(100)
         self.batch_progress_label.setText("准备中…")
+        self.portrait_batch_progress_bar.setValue(0)
+        self.portrait_batch_progress_bar.setMaximum(100)
+        self.portrait_batch_progress_label.setText("准备中…")
+        self.batch_pause_btn.setText("暂停")
+        self.portrait_batch_pause_btn.setText("暂停")
         self.batch_progress_frame.show()
+        self.portrait_batch_progress.setVisible(self._portrait_mode)
         if hasattr(self, 'batch_btn'):
             self.batch_btn.setEnabled(False)
+        if hasattr(self, 'portrait_batch_btn'):
+            self.portrait_batch_btn.setEnabled(False)
+        self._layout_portrait_overlays()
 
     def _on_batch_progress(self, completed, total):
         """批量翻译进度更新回调"""
         if total > 0:
             pct = int(completed / total * 100)
             self.batch_progress_bar.setValue(pct)
+            self.portrait_batch_progress_bar.setValue(pct)
         self.batch_progress_label.setText(f"{completed} / {total} 页已完成")
+        self.portrait_batch_progress_label.setText(f"{completed} / {total} 页已完成")
 
     def _on_batch_finished(self, success, failed):
         """批量翻译完成回调"""
+        self._batch_active = False
         self.batch_progress_frame.hide()
+        self.portrait_batch_progress.hide()
         if hasattr(self, 'batch_btn'):
             self.batch_btn.setEnabled(True)
+        if hasattr(self, 'portrait_batch_btn'):
+            self.portrait_batch_btn.setEnabled(True)
         if failed:
             self.status_bar.showMessage(f"批量翻译完成：{success} 成功，{failed} 失败", 5000)
         else:
@@ -1473,16 +2131,23 @@ class MainWindow(QMainWindow):
         if self.batch_manager.is_paused():
             self.batch_manager.resume()
             self.batch_pause_btn.setText("暂停")
+            self.portrait_batch_pause_btn.setText("暂停")
         else:
             self.batch_manager.pause()
             self.batch_pause_btn.setText("继续")
+            self.portrait_batch_pause_btn.setText("继续")
 
     def _on_batch_cancel(self):
         """取消批量翻译"""
         self.batch_manager.cancel()
+        self._batch_active = False
         self.batch_progress_frame.hide()
+        self.portrait_batch_progress.hide()
         if hasattr(self, 'batch_btn'):
             self.batch_btn.setEnabled(True)
+        if hasattr(self, 'portrait_batch_btn'):
+            self.portrait_batch_btn.setEnabled(True)
+        self._update_page_info()
 
     def translate_current_page(self):
         """F5 翻译当前页"""
@@ -1511,6 +2176,11 @@ class MainWindow(QMainWindow):
     
     def closeEvent(self, event):
         """窗口关闭时优雅停止所有后台线程并清理临时目录和文件"""
+        if hasattr(self, "_reader_mode_timer"):
+            self._reader_mode_timer.stop()
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
         # 文件浏览器关闭清理（保存阅读位置 + 清理压缩包临时目录）
         self.file_browser.shutdown()
         # 终止预翻译 worker
