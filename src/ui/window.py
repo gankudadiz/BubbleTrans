@@ -371,6 +371,10 @@ class MainWindow(QMainWindow):
 
         # === 预翻译管理器 ===
         _cfg = load_config()
+        # 每次启动都默认显示图上译文；关闭只影响本次显示，重启后恢复开启。
+        if not _cfg.get("overlay_enabled", True):
+            save_config({"overlay_enabled": True})
+            llm_engine.overlay_enabled = True
         self.prefetch_manager = PrefetchManager(
             self.translation_cache,
             max_concurrent=_cfg.get("prefetch_concurrent", 2),
@@ -441,7 +445,7 @@ class MainWindow(QMainWindow):
             checked=bool(load_config().get("overlay_enabled", True)),
             parent=self,
         )
-        self.overlay_toggle.setToolTip("在漫画上覆盖显示译文（可随时切回原图）")
+        self.overlay_toggle.setToolTip("仅控制遮罩显示；翻译始终会生成位置，重新开启无需重新翻译")
         self.overlay_toggle.toggled.connect(self._on_overlay_toggled)
         toolbar.addWidget(self.overlay_toggle)
 
@@ -1035,11 +1039,18 @@ class MainWindow(QMainWindow):
     # ===================== 设置对话框 =====================
 
     def open_settings(self):
+        was_overlay_enabled = bool(load_config().get("overlay_enabled", True))
         dlg = SettingsDialog(self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
+            overlay_enabled = bool(load_config().get("overlay_enabled", True))
+            if was_overlay_enabled and not overlay_enabled:
+                if not self._confirm_disable_overlay():
+                    save_config({"overlay_enabled": True})
+                    llm_engine.overlay_enabled = True
+                    overlay_enabled = True
             # 设置可能改了字号/开关，立即重绘当前页 overlay
             if hasattr(self, "overlay_toggle"):
-                self.overlay_toggle.setChecked(bool(load_config().get("overlay_enabled", True)))
+                self.overlay_toggle.setChecked(overlay_enabled)
             self._apply_overlay()
 
     def _overlay_settings(self):
@@ -1060,10 +1071,32 @@ class MainWindow(QMainWindow):
             return
         self.canvas.set_overlay(self.current_blocks, self._overlay_settings())
 
+    def _confirm_disable_overlay(self) -> bool:
+        """关闭遮罩显示前说明实际影响，避免误以为之后需要重新翻译。"""
+        reply = QMessageBox.question(
+            self,
+            "关闭图上译文",
+            "关闭后只会隐藏遮罩，翻译时仍会一并生成并缓存文字位置"
+            "（会继续消耗这部分模型输出）。\n\n"
+            "之后重新开启可立即显示，无需重新翻译。\n\n"
+            "是否关闭图上译文显示？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return reply == QMessageBox.StandardButton.Yes
+
     def _on_overlay_toggled(self, checked: bool):
+        if not checked and not self._confirm_disable_overlay():
+            # 取消关闭：把滑块恢复为开启，不触发 toggled 信号。
+            self.overlay_toggle.setChecked(True)
+            return
         save_config({"overlay_enabled": bool(checked)})
         llm_engine.overlay_enabled = bool(checked)
         self._apply_overlay()
+        if checked and self.translated_text and not self.current_blocks:
+            self.status_bar.showMessage(
+                "当前页缓存缺少图上位置，重新翻译本页后可显示遮罩", 6000
+            )
 
     # ===================== 分段切换 =====================
 

@@ -17,8 +17,8 @@ A comic speech-bubble translator powered by multimodal LLMs — text recognition
 
 ![On-page overlay](file/图上译文_演示.png)
 
-*图上译文：翻译时由同一多模态模型返回文字位置，中文直接覆盖在漫画气泡上；右侧仍保留对照、剧情总结和翻译备注。工具栏可随时开关，Settings 可调字号与卡片模式。*
-*On-page overlay: the same multimodal model returns text positions with the translation, so translated cards are drawn directly over the comic. The side panel still keeps paired text, page summary, and notes. Toggle it from the toolbar; adjust font and card settings in Settings.*
+*图上译文：翻译时由同一多模态模型返回文字位置，中文直接覆盖在漫画气泡上；右侧仍保留对照、剧情总结和翻译备注。工具栏开关只控制显示，关闭不会丢掉位置数据，重新开启无需重新翻译；每次启动默认开启，Settings 可调字号与卡片模式。*
+*On-page overlay: the same multimodal model always returns text positions with the translation, so translated cards are drawn directly over the comic. The side panel still keeps paired text, page summary, and notes. The toolbar toggle only controls visibility: hiding the overlay does not discard positions, so re-enabling it never re-translates the page. It starts visible on every launch; adjust font and card settings in Settings.*
 
 ---
 
@@ -27,10 +27,11 @@ A comic speech-bubble translator powered by multimodal LLMs — text recognition
 ### 翻译
 
 - **全页翻译**：点击按钮，LLM 同时识别图片文字并翻译，右侧显示译文
+- **通顺重写（可选，简体中文）**：在 Settings 开启后，第一遍看图识别、定位并得到初译；第二遍按英文原文用更自然的中文重说一遍，中文初译只作多义词和物品名称的核对稿，不照搬句式。固定译名可跨页配置（填写后优先于逐页初译备注）。第一遍段落/位置块数量不一致时自动重试；通顺重写会增加一次纯文本 API 调用，重写失败或段数对不上时自动保留第一遍译文
 - **框选翻译**：鼠标拖框选择任意气泡区域单独翻译
 - **批量翻译**：按页码范围一次性翻译多页，带进度条与暂停/取消
 - **译文 / 对照 / 原文 三态视图**：默认「对照」，按段落逐段配对译文与原文（原文以灰色小字紧随），一眼核对识图顺序；也可一键只看译文或只看原文
-- **图上译文（Overlay）**：翻译时让同一多模态模型同时返回文字位置，直接在漫画上覆盖显示译文，不拆成两次请求。字号、最小字号、卡片模式、字号基准可在 Settings 调整，工具栏可随时开关。旧缓存会自动补位置，解析失败时自动回退右侧栏
+- **图上译文（Overlay）**：翻译时始终让同一多模态模型同时返回文字位置并缓存，直接在漫画上覆盖显示译文，不拆成两次请求。字号、最小字号、卡片模式、字号基准可在 Settings 调整；工具栏开关只控制显示，关闭时仍会生成位置（关闭前会确认），之后重新开启可立即显示，无需重新翻译。每次启动默认开启。旧缓存缺少位置时，重新翻译本页即可补全
 - **长上下文模式**：Settings 可标记模型支持 1M 上下文，批量翻译会带入更多前页剧情；不改变图片分辨率和 OCR 方式
 - **目标语言切换**：支持简体中文、日本語、한국어、English、Français 等
 
@@ -54,10 +55,11 @@ A comic speech-bubble translator powered by multimodal LLMs — text recognition
 ### Translation
 
 - **Full-page**: One click, LLM recognizes + translates all text on the page
+- **Fluency rewrite (optional, Simplified Chinese)**: When enabled in Settings, the multimodal pass recognizes text and locations as usual, then a second text-only pass rewrites the Chinese from the English source. The first-pass Chinese is supplied only as a word-sense reference, not as prose to polish. A fixed glossary takes priority over per-page notes. The multimodal pass is retried if paragraph/location counts disagree. This adds one text API call; on failure or a paragraph-count mismatch the first-pass translation is kept
 - **Area selection**: Drag-select any speech bubble for targeted translation
 - **Batch translation**: Translate a page range in one go, with a progress bar plus pause/cancel
 - **Three-state view**: translation / paired / original — the paired view places each translated paragraph right above its greyed source text, so reading order can be checked at a glance
-- **On-page overlay**: the same multimodal model can return text positions with the translation in one request, so translated cards are drawn over the comic. Font size, minimum font size, card mode, and font reference are configurable in Settings; the toolbar toggles the overlay. Old cache entries automatically request positions; parsing failures fall back to the side panel
+- **On-page overlay**: the same multimodal model always returns and caches text positions with the translation in one request, so translated cards are drawn over the comic. Font size, minimum font size, card mode, and font reference are configurable in Settings. The toolbar toggle only controls visibility: hiding still generates positions (with a confirmation prompt), and re-enabling never re-translates the page. It starts visible on every launch. Re-translate a page to backfill an old cache entry that has no positions
 - **Long-context mode**: a Settings checkbox marks the model as 1M-context capable, letting batch translation carry more previous-page plot context. It does not change image resolution or OCR behavior
 - **Target language**: 简体中文, 日本語, 한국어, English, Français, and more
 
@@ -87,7 +89,7 @@ A comic speech-bubble translator powered by multimodal LLMs — text recognition
 5. 选中图片 → 点击「**翻译当前页**」
 6. 或左键拖框选择气泡区域翻译
 7. 右侧「对照」视图逐段查看译文与原文 + 剧情总结
-8. 可选：点击工具栏「图上译文」直接看漫画上的中文覆盖；在 Settings → 图上译文 / Overlay 调整字号、卡片模式等
+8. 可选：点击工具栏「图上译文」直接看漫画上的中文覆盖；关闭只隐藏显示，重新开启无需重译；在 Settings → 图上译文 / Overlay 调整字号、卡片模式等
 
 ---
 
@@ -135,6 +137,8 @@ Only 4 packages. PaddleOCR / paddlepaddle from v1.0 are completely removed.
 | `active_profile` | 当前激活的配置档案 |
 | `target_lang` | 目标翻译语言 |
 | `overlay_*` | 图上译文开关、字号、卡片模式等，可在 Settings 中调整 |
+| `fluency_rewrite_enabled` | 是否启用通顺重写（仅简体中文；默认关闭，Settings 可开启） |
+| `fluency_rewrite_glossary` | 可选的固定译名参考，跨页保持人名、地名、组织名一致 |
 
 `config.json` 包含 API Key，已在 `.gitignore` 中排除。
 

@@ -312,10 +312,27 @@ class SettingsDialog(QDialog):
         if idx >= 0:
             self.lang_combo.setCurrentIndex(idx)
         form.addRow("目标语言:", self.lang_combo)
+
+        # ===== 通顺重写（中文第二遍） =====
+        config = load_config()
+        self.fluency_rewrite_check = QCheckBox("通顺重写：看懂原文后，用中文重新说一遍（推荐）")
+        self.fluency_rewrite_check.setChecked(bool(config.get("fluency_rewrite_enabled", False)))
+        self.fluency_rewrite_check.setToolTip(
+            "仅简体中文生效。第一遍仍由多模态模型识别并翻译、定位；"
+            "第二遍按英文原文重写成自然台词，中文初译只作词义核对，不照搬句式。会增加一次纯文本 API 调用；"
+            "重写失败或段数对不上时自动保留第一遍译文。"
+        )
+        form.addRow("", self.fluency_rewrite_check)
+
+        self.fluency_rewrite_glossary_edit = QLineEdit(str(config.get("fluency_rewrite_glossary", "") or ""))
+        self.fluency_rewrite_glossary_edit.setPlaceholderText("可选：固定译名，用分号隔开。例：方舟M Ark M；哈维 Harvey")
+        self.fluency_rewrite_glossary_edit.setToolTip(
+            "跨页固定的人名、地名、组织名，也可写容易译错的普通词。填写后优先于每页初译备注；留空时自动参考初译备注。"
+        )
+        form.addRow("通顺重写译名:", self.fluency_rewrite_glossary_edit)
         
         # ===== 预翻译设置 =====
         self.prefetch_check = QCheckBox("翻页时自动预翻译")
-        config = load_config()
         self.prefetch_check.setChecked(config.get("prefetch_enabled", False))
         form.addRow("", self.prefetch_check)
 
@@ -338,7 +355,7 @@ class SettingsDialog(QDialog):
 
         self.overlay_check = QCheckBox("在漫画上覆盖显示译文（图上译文）")
         self.overlay_check.setChecked(bool(config.get("overlay_enabled", True)))
-        self.overlay_check.setToolTip("开启后，翻译请求会同时要求模型返回文字位置；失败时自动回退右侧栏")
+        self.overlay_check.setToolTip("仅控制遮罩显示；翻译始终生成并缓存位置，重新开启无需重新翻译")
         overlay_form.addRow("", self.overlay_check)
 
         self.overlay_font_spin = QSpinBox()
@@ -723,6 +740,8 @@ class SettingsDialog(QDialog):
         llm_engine.overlay_card_size = self.overlay_card_combo.currentData()
         llm_engine.overlay_font_reference = self.overlay_font_ref_combo.currentData()
         llm_engine.supports_long_context = self.long_context_check.isChecked()
+        llm_engine.fluency_rewrite_enabled = self.fluency_rewrite_check.isChecked()
+        llm_engine.fluency_rewrite_glossary = self.fluency_rewrite_glossary_edit.text().strip()
         
         # 保存到当前档案
         llm_engine.save_profile(
@@ -730,9 +749,6 @@ class SettingsDialog(QDialog):
             disable_thinking=disable_thinking,
             protocol=proto
         )
-        # 如果切换了档案，同步激活
-        if profile_name != llm_engine.active_profile:
-            llm_engine.switch_profile(profile_name)
         # 保存通用设置
         save_config({
             "target_lang": llm_engine.target_lang,
@@ -748,7 +764,13 @@ class SettingsDialog(QDialog):
             "overlay_card_size": self.overlay_card_combo.currentData(),
             "overlay_font_reference": self.overlay_font_ref_combo.currentData(),
             "supports_long_context": self.long_context_check.isChecked(),
+            "fluency_rewrite_enabled": self.fluency_rewrite_check.isChecked(),
+            "fluency_rewrite_glossary": self.fluency_rewrite_glossary_edit.text().strip(),
         })
+        # 如果切换了档案，同步激活。放在通用设置落盘之后，避免 _load_from_config
+        # 把刚设置的语言、通顺重写等选项读回旧值。
+        if profile_name != llm_engine.active_profile:
+            llm_engine.switch_profile(profile_name)
         
         # 保存成功后结束草稿态（草稿此刻已落盘为正式档案）
         self._draft_profile_name = None

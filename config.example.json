@@ -16,5 +16,7 @@
   "overlay_card_size": "text",
   "overlay_font_reference": "height",
   "supports_long_context": false,
-  "vision_max_side": 2400
+  "vision_max_side": 2400,
+  "fluency_rewrite_enabled": false,
+  "fluency_rewrite_glossary": ""
 }

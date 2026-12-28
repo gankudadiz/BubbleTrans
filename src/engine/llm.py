@@ -34,6 +34,7 @@ BubbleTrans - 大语言模型翻译引擎模块
 import os               # 操作系统功能（环境变量等）
 import base64           # Base64编码解码（用于图片转码）
 import difflib          # 原文片段对齐（防止模型把位置顺序写乱）
+import logging
 import re               # 正则表达式（用于解析LLM返回结果）
 from typing import Optional  # 类型标注
 from utils.cache import TranslationCache  # type: ignore[import-untyped]
@@ -52,6 +53,16 @@ import httpx
 # ============================================================================
 # 加载配置文件的工具函数
 from utils.config import load_config
+from engine.fluency import (
+    apply_rewrite_to_blocks,
+    build_rewrite_system_prompt,
+    build_rewrite_user_prompt,
+    has_same_row_inversion,
+    parse_rewrite_response,
+    split_paragraphs,
+)
+
+_logger = logging.getLogger("BubbleTrans")
 
 
 # ============================================================================
@@ -139,7 +150,8 @@ class LLMEngine:
         self.protocol = "openai"                                # API协议: "openai" 或 "anthropic"
         self.client = None                                      # OpenAI客户端实例
         self.active_profile = "默认"                            # 当前激活的配置档案
-        # 图上译文 / 长上下文设置（均由 config.json 控制）
+        # 图上译文显示开关 / 长上下文设置（均由 config.json 控制）。
+        # overlay_enabled 只控制是否显示遮罩；翻译请求始终生成文字位置。
         self.overlay_enabled = True
         self.overlay_font_px = 40
         self.overlay_font_reference_height = 3057
@@ -148,6 +160,10 @@ class LLMEngine:
         self.overlay_font_reference = "height"
         self.supports_long_context = False
         self.vision_max_side = 2400
+        # 通顺重写：第一遍仍由多模态模型识别+直译并给出位置，
+        # 第二遍只看原文重新说中文，不改原文和坐标。
+        self.fluency_rewrite_enabled = False
+        self.fluency_rewrite_glossary = ""
         
         # 翻译缓存（由 MainWindow 注入）
         self.cache: Optional[TranslationCache] = None
@@ -175,6 +191,8 @@ class LLMEngine:
         self.overlay_font_reference = str(config.get("overlay_font_reference", "height") or "height")
         self.supports_long_context = bool(config.get("supports_long_context", False))
         self.vision_max_side = int(config.get("vision_max_side", 2400) or 2400)
+        self.fluency_rewrite_enabled = bool(config.get("fluency_rewrite_enabled", False))
+        self.fluency_rewrite_glossary = str(config.get("fluency_rewrite_glossary", "") or "")
         
         # ===== 自动迁移旧格式 =====
         if "profiles" not in config:
@@ -468,6 +486,13 @@ class LLMEngine:
 1. 识别图片中所有文字，按阅读顺序整理成段落
 2. 将原文翻译成{target_lang}
 
+阅读顺序与分段（必须遵守）：
+- 一个气泡或一个叙述框里的全部文字算一段。同一个框里的标题+日期、引号内外两部分、几个短句，都不要按句号拆成多段；只有不同的气泡或不同文本框才分段。
+- 多栏页面按栏读，不要按整页的 y 坐标从上到下把不同栏的气泡穿插在一起。先读跨栏的大分镜；进入分栏后，先从上到下读完左栏，再读右栏。贯穿整页的右侧竖栏通常在左边各格之后读，不能因为它的气泡位置更靠上就插进左栏中间。
+- 同一排并列的多个竖长分镜格（尤其页面底部一排小格），按分镜格从左到右逐格读完，再进入下一排；不能因为右边格子里的气泡位置更高，就先读右边的气泡。
+- 用对白承接检查顺序：如果一个气泡是在回答另一栏下方才出现的问题，或回应下方才出现的话，它必须排在那句之后。
+- <原文>、<{lang_tag}>、<位置> 的段落/行数必须完全相等，一一对应。每个文本框只能出现一次。
+
 核心原则：译文读起来必须像中文漫画的台词，不能像翻译出来的文字。
 
 翻译风格要求：
@@ -538,14 +563,17 @@ class LLMEngine:
         """
         lang_tag = self._get_language_tag(target_lang)
 
-        # 提取原文（标签后可能有或没有换行）
-        origin_match = re.search(r'<原文>\s*(.*?)</原文>', response_text, re.DOTALL)
-        origin_text = origin_match.group(1).strip() if origin_match else ""
-
-        # 提取译文（标签后可能有或没有换行）
-        trans_pattern = rf'<{re.escape(lang_tag)}>\s*(.*?)</{re.escape(lang_tag)}>'
-        trans_match = re.search(trans_pattern, response_text, re.DOTALL)
-        translated_text = trans_match.group(1).strip() if trans_match else ""
+        # 提取原文/译文。优先严格配对结束标签；有些模型会漏写 </原文> 或
+        # </中文>，但后续分区（<中文>/<位置>/<总结>）仍在、内容也完整。
+        # 这时按下个分区标题截断恢复，避免一次格式漏写浪费整页翻译。
+        origin_text, origin_match, origin_recovered = self._extract_section(
+            response_text, "原文", [lang_tag, "位置", "总结"]
+        )
+        translated_text, trans_match, trans_recovered = self._extract_section(
+            response_text, lang_tag, ["位置", "总结"]
+        )
+        if origin_recovered or trans_recovered:
+            _logger.info("模型漏写了结束标签，已按后续分区标题恢复解析")
 
         # ===== 严格校验：缺标签或内容为空 → 判定为失败输出 =====
         # 例外：模型在两边都显式声明"本页无文字"时，说明这是真的无字页，允许空文本
@@ -594,6 +622,25 @@ class LLMEngine:
         summary_dict = {"plot": plot_text, "notes": notes_text, "blocks": blocks}
 
         return origin_text, translated_text, summary_dict
+
+    @staticmethod
+    def _extract_section(response_text, tag, next_tags):
+        """提取一个 XML 风格分区；返回 (内容, 是否找到, 是否容错恢复)。
+
+        严格模式必须看到 `</tag>`。容错模式只接受后面确实还有已知分区标题的
+        情况，因此不会把截断在半截的回复当成完整译文。
+        """
+        escaped = re.escape(tag)
+        strict = re.search(rf"<{escaped}>\s*(.*?)</{escaped}>", response_text, re.DOTALL)
+        if strict:
+            return strict.group(1).strip(), True, False
+        following = "|".join(re.escape(t) for t in next_tags)
+        recovered = re.search(
+            rf"<{escaped}>\s*(.*?)(?=<(?:{following})\s*>)", response_text, re.DOTALL
+        )
+        if recovered:
+            return recovered.group(1).strip(), True, True
+        return "", False, False
     
     def _normalize_paragraphs(self, text):
         """确保段落间用空行分隔（兼容模型不遵循指令的情况）"""
@@ -667,8 +714,8 @@ class LLMEngine:
         优先用每行末尾的原文片段对齐段落；只有模型没给片段时才退回按序号对齐。
         这样即使模型把 <位置> 按页面空间顺序重排，也不会让后续框整体错位。
         """
-        match = re.search(r'<位置>\s*(.*?)</位置>', response_text, re.DOTALL)
-        if not match:
+        position_text, found, _ = self._extract_section(response_text, "位置", ["总结"])
+        if not found:
             return []
 
         origin_paras = [p.strip() for p in re.split(r'\n\s*\n', (origin_text or '').strip()) if p.strip()]
@@ -678,7 +725,7 @@ class LLMEngine:
 
         blocks = []
         used = set()
-        for raw_line in match.group(1).splitlines():
+        for raw_line in position_text.splitlines():
             line = raw_line.strip().strip('|').strip()
             if not line:
                 continue
@@ -727,6 +774,150 @@ class LLMEngine:
         blocks.sort(key=lambda b: b['reading_order'])
         return blocks
 
+    # ===================== 通顺重写（第二遍，纯文本） =====================
+
+    def _complete_text(self, system_prompt: str, user_prompt: str, max_tokens: int = 3072) -> str:
+        """发送一次纯文本请求，供通顺重写使用（不传图片）。"""
+        if self.protocol == "anthropic":
+            endpoint = self._get_anthropic_endpoint(self.base_url)
+            headers = self._get_anthropic_headers(self.api_key)
+            payload = {
+                "model": self.model,
+                "max_tokens": max_tokens,
+                "system": system_prompt,
+                "messages": [{"role": "user", "content": user_prompt}],
+            }
+            if self.disable_thinking:
+                payload["thinking"] = {"type": "disabled"}
+                payload["temperature"] = 0.3
+            try:
+                with httpx.Client(timeout=120.0) as http_client:
+                    resp = http_client.post(endpoint, headers=headers, json=payload)
+                if resp.status_code != 200:
+                    raise TranslationError(f"重写 API 请求错误 ({resp.status_code}): {resp.text}")
+                data = resp.json()
+                text = "".join(
+                    b.get("text", "") for b in data.get("content", []) if b.get("type") == "text"
+                ).strip()
+                return text
+            except TranslationError:
+                raise
+            except Exception as e:
+                raise TranslationError(f"重写 API 调用失败: {e}") from e
+
+        if not self.client:
+            raise TranslationError("OpenAI 客户端未初始化，无法进行通顺重写")
+        req_params = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "max_tokens": max_tokens,
+        }
+        if self.disable_thinking:
+            req_params["extra_body"] = {"thinking": {"type": "disabled"}}
+            req_params["temperature"] = 0.3
+        try:
+            response = self.client.chat.completions.create(**req_params)
+            return (response.choices[0].message.content or "").strip()
+        except Exception as e:
+            raise TranslationError(f"重写 API 调用失败: {e}") from e
+
+    def rewrite_for_fluency(self, origin_text: str, translated_text: str, summary=None) -> str:
+        """用原文重新说一遍中文，成功时同步更新覆盖层 blocks 的译文。
+
+        原文与第一遍中文直译分开给出：直译只用于核对多义词和具体所指，
+        不当作需要润色的正文。段数必须与第一遍一致；解析失败会重试一次，
+        仍失败则返回第一遍译文，不让整页翻译失败。
+        """
+        if not self.fluency_rewrite_enabled:
+            return translated_text
+        if self.target_lang != "简体中文":
+            return translated_text
+
+        source_paras = split_paragraphs(origin_text)
+        draft_paras = split_paragraphs(translated_text)
+        if not source_paras:
+            return translated_text
+        if len(source_paras) != len(draft_paras):
+            _logger.warning(
+                "通顺重写跳过：原文 %d 段、初译 %d 段不一致",
+                len(source_paras), len(draft_paras),
+            )
+            return translated_text
+
+        configured_glossary = (self.fluency_rewrite_glossary or "").strip()
+        if configured_glossary:
+            # 用户固定译名优先；填写后不再混入可能译法不一致的逐页备注。
+            glossary = configured_glossary
+        else:
+            notes = summary.get("notes", "") if isinstance(summary, dict) else ""
+            glossary = (
+                "初译备注（只用来沿用专名和已有称呼，不要照抄措辞）：\n" + notes.strip()
+                if notes and notes.strip() else ""
+            )
+        user_prompt = build_rewrite_user_prompt(
+            source_paras, glossary, reference_paragraphs=draft_paras
+        )
+
+        last_error = None
+        for attempt in range(1, 3):
+            try:
+                raw = self._complete_text(
+                    build_rewrite_system_prompt(len(source_paras)), user_prompt
+                )
+                rewritten = parse_rewrite_response(raw, len(source_paras))
+                apply_rewrite_to_blocks(summary, rewritten)
+                _logger.info("通顺重写完成: %d 段", len(rewritten))
+                return "\n\n".join(rewritten)
+            except Exception as e:
+                last_error = e
+                _logger.warning("通顺重写第 %d 次失败: %s", attempt, e)
+
+        _logger.warning("通顺重写失败，保留第一遍译文: %s", last_error)
+        return translated_text
+
+    def _apply_fluency_rewrite(self, result):
+        """对第一遍看图结果套用通顺重写；任何异常都回退到第一遍结果。"""
+        origin_text, translated_text, summary = result
+        if not self.fluency_rewrite_enabled or self.last_from_cache:
+            return result
+        try:
+            final_text = self.rewrite_for_fluency(origin_text, translated_text, summary)
+            return origin_text, final_text, summary
+        except Exception as e:
+            _logger.warning("通顺重写异常，保留第一遍译文: %s", e)
+            return result
+
+    def _translation_structure_ok(self, result) -> bool:
+        """检查第一遍的段落与位置块是否一一对应，避免拆句导致覆盖层漏块。
+
+        这里只把数量/编号不一致当作硬错误。同排倒序检测仅作为日志线索，
+        不能据此拒绝整页：多格拼贴页中，右边分镜里的低气泡在坐标上可能和
+        左侧下一排气泡齐平，但阅读顺序仍可能按分镜先右后左，启发式会误判。
+        """
+        origin_text, translated_text, summary = result
+        origin_paras = split_paragraphs(origin_text)
+        translated_paras = split_paragraphs(translated_text)
+        if len(origin_paras) != len(translated_paras):
+            return False
+        if not origin_paras:
+            return True
+        blocks = summary.get("blocks") if isinstance(summary, dict) else None
+        if not isinstance(blocks, list) or len(blocks) != len(origin_paras):
+            return False
+        orders = {
+            block.get("reading_order")
+            for block in blocks
+            if isinstance(block, dict)
+        }
+        if orders != set(range(1, len(origin_paras) + 1)):
+            return False
+        return True
+
+    # ===================== 翻译主流程 =====================
+
     def translate_image(self, image_path, context: str | None = None):
         """
         翻译图片中的文字
@@ -769,16 +960,26 @@ class LLMEngine:
             if cached:
                 cached_summary = cached.get("summary") or {}
                 cached_blocks = cached_summary.get("blocks") or []
+                cached_result = (cached.get("original", ""), cached.get("translated", ""), cached_summary)
                 has_text = bool((cached.get("original") or "").strip() or (cached.get("translated") or "").strip())
-                # 旧缓存只有译文、没有图上位置，或者 blocks 没有原文片段（旧版对齐方式）。
-                # 开启 overlay 时重新请求一次，成功后写回带 snippet 的新缓存。
-                needs_positions = not cached_blocks or all(not b.get("snippet") for b in cached_blocks)
-                if not (self.overlay_enabled and has_text and needs_positions):
+                # 位置数据始终随翻译生成，这样图上译文只控制显示，随时开关都无需重译。
+                # 旧缓存只有译文、没有图上位置，或者 blocks 没有原文片段（旧版对齐方式），
+                # 都视为不完整，重新翻译时补全并写回带 snippet 的新缓存。
+                needs_positions = has_text and (
+                    not cached_blocks
+                    or all(not isinstance(b, dict) or not b.get("snippet") for b in cached_blocks)
+                )
+                cache_valid = self._translation_structure_ok(cached_result)
+                if not cache_valid:
+                    _logger.warning("缓存结构不完整，忽略并重新翻译: %s", os.path.basename(image_path))
+                elif needs_positions:
+                    _logger.info("缓存缺少原文位置片段，重新请求补全: %s", os.path.basename(image_path))
+                if cache_valid and not needs_positions:
                     self.last_from_cache = True
-                    return cached["original"], cached["translated"], cached_summary
+                    return cached_result
 
         # ===== 构建系统提示词 =====
-        system_prompt = self._build_system_prompt(self.target_lang, with_blocks=self.overlay_enabled)
+        system_prompt = self._build_system_prompt(self.target_lang, with_blocks=True)
         if context:
             system_prompt = system_prompt + "\n\n" + context
 
@@ -786,16 +987,46 @@ class LLMEngine:
         base64_image = self.encode_image(
             image_path,
             max_size=self.vision_max_side,
-            with_grid=self.overlay_enabled,
+            with_grid=True,
         )
         if not base64_image:
             raise TranslationError(f"图片编码失败: {image_path}")
         
         # ===== 根据协议分发调用 =====
-        if self.protocol == "anthropic":
-            return self._translate_image_anthropic(image_path, base64_image, system_prompt)
-        else:
-            return self._translate_image_openai(image_path, base64_image, system_prompt)
+        # 模型偶尔会把同一文本框里的两句拆成两段（例如标题 + 日期），导致
+        # <位置> 少一块或后续覆盖层错位。数量/编号不一致时重试整次看图调用；
+        # 三次仍不合格则报错，不把坏结构写进缓存或显示成正常译文。
+        # 同排倒序启发式只记日志，不作为拒绝整页的依据。
+        result = None
+        valid = False
+        for attempt in range(1, 4):
+            if self.protocol == "anthropic":
+                result = self._translate_image_anthropic(image_path, base64_image, system_prompt)
+            else:
+                result = self._translate_image_openai(image_path, base64_image, system_prompt)
+            if self.last_from_cache:
+                break
+            valid = self._translation_structure_ok(result)
+            if valid:
+                break
+            blocks = result[2].get("blocks", []) if isinstance(result[2], dict) else []
+            _logger.warning(
+                "第一遍翻译校验未通过（第 %d 次）：原文 %d 段、译文 %d 段、位置块 %d 个、同排倒序=%s",
+                attempt,
+                len(split_paragraphs(result[0])),
+                len(split_paragraphs(result[1])),
+                len(blocks),
+                has_same_row_inversion(blocks),
+            )
+        if not self.last_from_cache and not valid:
+            origin_count = len(split_paragraphs(result[0]))
+            translated_count = len(split_paragraphs(result[1]))
+            block_count = len(result[2].get("blocks", [])) if isinstance(result[2], dict) else 0
+            raise TranslationError(
+                f"第一遍返回的段落/位置块不完整（原文 {origin_count} 段、译文 {translated_count} 段、"
+                f"位置块 {block_count} 个），已放弃本次结果，请重试"
+            )
+        return self._apply_fluency_rewrite(result)
 
     def _translate_image_openai(self, image_path, base64_image, system_prompt):
         """通过 OpenAI 兼容协议 (Chat Completions) 执行翻译"""
@@ -916,8 +1147,12 @@ class LLMEngine:
             return None
         cached = self.cache.get_fallback(image_path)
         if cached:
+            candidate = (cached["original"], cached["translated"], cached["summary"])
+            if not self._translation_structure_ok(candidate):
+                _logger.warning("降级缓存结构不完整，忽略: %s", os.path.basename(image_path))
+                return None
             self.last_from_cache = True
-            return cached["original"], cached["translated"], cached["summary"]
+            return candidate
         return None
     
     def test_connection(self, api_key, base_url, model, disable_thinking=True, protocol="openai"):

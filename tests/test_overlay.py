@@ -1,6 +1,7 @@
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from engine.llm import LLMEngine
 from ui.overlay import render_overlay
@@ -159,6 +160,99 @@ Third line
         # bbox is normalized 0..1000, so the expected pixel center is (200, 180).
         self.assertLess(abs(center_x - 200), 25)
         self.assertLess(abs(center_y - 180), 25)
+
+
+class OverlayCacheRefreshTests(unittest.TestCase):
+    def _engine(self, overlay_enabled, cached):
+        engine = LLMEngine.__new__(LLMEngine)
+        engine.api_key = "test-key"
+        engine.protocol = "openai"
+        engine.client = object()
+        engine.target_lang = "简体中文"
+        engine.overlay_enabled = overlay_enabled
+        engine.vision_max_side = 2400
+        engine.fluency_rewrite_enabled = False
+        engine.cache = mock.Mock()
+        engine.cache.get.return_value = cached
+        engine._build_system_prompt = mock.Mock(return_value="system")
+        engine.encode_image = mock.Mock(return_value="base64")
+        engine._translate_image_openai = mock.Mock(return_value=(
+            "Hello",
+            "你好",
+            {"plot": "", "notes": "", "blocks": [{
+                "id": 1,
+                "type": "dialogue",
+                "original": "Hello",
+                "translation": "你好",
+                "bbox": [100, 100, 300, 200],
+                "reading_order": 1,
+                "snippet": "Hello",
+            }]},
+        ))
+        return engine
+
+    def test_enabled_overlay_bypasses_cached_translation_without_positions(self):
+        cached = {
+            "original": "Hello",
+            "translated": "你好",
+            "summary": {"plot": "", "notes": "", "blocks": []},
+        }
+        with tempfile.NamedTemporaryFile(suffix=".png") as image:
+            engine = self._engine(True, cached)
+            origin, translated, summary = engine.translate_image(image.name)
+
+        self.assertEqual((origin, translated), ("Hello", "你好"))
+        self.assertEqual(summary["blocks"][0]["bbox"], [100, 100, 300, 200])
+        self.assertFalse(engine.last_from_cache)
+        engine._translate_image_openai.assert_called_once()
+        engine._build_system_prompt.assert_called_once_with("简体中文", with_blocks=True)
+        engine.encode_image.assert_called_once_with(
+            image.name, max_size=2400, with_grid=True
+        )
+
+    def test_batch_translation_with_overlay_hidden_still_generates_positions(self):
+        # 批量翻译、预翻译和当前页最终都调用 translate_image；
+        # 隐藏遮罩不能改变请求内容，也不能跳过位置块校验。
+        cached = {
+            "original": "Hello",
+            "translated": "你好",
+            "summary": {"plot": "", "notes": "", "blocks": []},
+        }
+        with tempfile.NamedTemporaryFile(suffix=".png") as image:
+            engine = self._engine(False, cached)
+            origin, translated, summary = engine.translate_image(image.name)
+
+        self.assertEqual((origin, translated), ("Hello", "你好"))
+        self.assertEqual(summary["blocks"][0]["bbox"], [100, 100, 300, 200])
+        self.assertFalse(engine.last_from_cache)
+        engine._translate_image_openai.assert_called_once()
+        engine._build_system_prompt.assert_called_once_with("简体中文", with_blocks=True)
+        engine.encode_image.assert_called_once_with(
+            image.name, max_size=2400, with_grid=True
+        )
+
+    def test_hidden_overlay_uses_valid_cached_translation_with_positions(self):
+        cached = {
+            "original": "Hello",
+            "translated": "你好",
+            "summary": {"plot": "", "notes": "", "blocks": [{
+                "id": 1,
+                "type": "dialogue",
+                "original": "Hello",
+                "translation": "你好",
+                "bbox": [100, 100, 300, 200],
+                "reading_order": 1,
+                "snippet": "Hello",
+            }]},
+        }
+        with tempfile.NamedTemporaryFile(suffix=".png") as image:
+            engine = self._engine(False, cached)
+            origin, translated, summary = engine.translate_image(image.name)
+
+        self.assertEqual((origin, translated), ("Hello", "你好"))
+        self.assertEqual(summary["blocks"][0]["bbox"], [100, 100, 300, 200])
+        self.assertTrue(engine.last_from_cache)
+        engine._translate_image_openai.assert_not_called()
 
 
 if __name__ == "__main__":
