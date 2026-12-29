@@ -353,8 +353,10 @@ class LLMEngine:
             draw.line([(x, 0), (x, h)], fill=line_color, width=max(1, w // 1000))
             draw.line([(0, y), (w, y)], fill=line_color, width=max(1, h // 1000))
         font_size = max(12, min(w, h) // 55)
+        font_root = os.environ.get("WINDIR") or os.environ.get("SystemRoot") or ""
+        font_path = os.path.join(font_root, "Fonts", "arial.ttf")
         try:
-            font = ImageFont.truetype(r"C:\Windows\Fonts\arial.ttf", font_size)
+            font = ImageFont.truetype(font_path, font_size)
         except OSError:
             font = ImageFont.load_default()
         for i in range(0, 11):

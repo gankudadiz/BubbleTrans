@@ -94,8 +94,10 @@ def add_grid(img: Image.Image) -> Image.Image:
 
     # Border ticks / labels. Keep labels small so they do not hide dialogue.
     font_size = max(12, min(w, h) // 55)
+    font_root = os.environ.get("WINDIR") or os.environ.get("SystemRoot") or ""
+    font_path = Path(font_root) / "Fonts" / "arial.ttf"
     try:
-        font = ImageFont.truetype(r"C:\Windows\Fonts\arial.ttf", font_size)
+        font = ImageFont.truetype(str(font_path), font_size)
     except OSError:
         font = ImageFont.load_default()
     for i in range(0, 11):
@@ -207,8 +209,10 @@ def map_to_page(bbox: list[int], crop: tuple[int, int, int, int] | None) -> list
 
 
 def load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    font_root = os.environ.get("WINDIR") or os.environ.get("SystemRoot") or ""
+    font_dir = Path(font_root) / "Fonts"
     for name in ("msyh.ttc", "msyhbd.ttc", "simhei.ttf", "arial.ttf"):
-        path = Path(r"C:\Windows\Fonts") / name
+        path = font_dir / name
         if path.exists():
             try:
                 return ImageFont.truetype(str(path), size)

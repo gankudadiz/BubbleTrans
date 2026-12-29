@@ -9,6 +9,7 @@ BubbleTrans - 图上译文绘制
 
 from __future__ import annotations
 
+import os
 import statistics
 from pathlib import Path
 from typing import Any
@@ -22,8 +23,10 @@ DEFAULT_MIN_FONT_PX = 10
 
 
 def load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    font_root = os.environ.get("WINDIR") or os.environ.get("SystemRoot") or ""
+    font_dir = Path(font_root) / "Fonts"
     for name in ("msyh.ttc", "msyhbd.ttc", "simhei.ttf", "arial.ttf"):
-        path = Path(r"C:\Windows\Fonts") / name
+        path = font_dir / name
         if path.exists():
             try:
                 return ImageFont.truetype(str(path), size)
