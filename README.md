@@ -20,6 +20,13 @@ A comic speech-bubble translator powered by multimodal LLMs — text recognition
 *图上译文：翻译时由同一多模态模型返回文字位置，中文直接覆盖在漫画气泡上；右侧仍保留对照、剧情总结和翻译备注。工具栏开关只控制显示，关闭不会丢掉位置数据，重新开启无需重新翻译；每次启动默认开启，Settings 可调字号与卡片模式。*
 *On-page overlay: the same multimodal model always returns text positions with the translation, so translated cards are drawn directly over the comic. The side panel still keeps paired text, page summary, and notes. The toolbar toggle only controls visibility: hiding the overlay does not discard positions, so re-enabling it never re-translates the page. It starts visible on every launch; adjust font and card settings in Settings.*
 
+### 竖屏阅读模式 / Portrait reading mode
+
+![Portrait reading mode](file/竖屏阅读模式_演示.webp)
+
+*竖屏阅读模式：在竖屏显示器上把窗口最大化后自动进入；顶部栏常驻，画布占满宽度；右下角页码可唤出右侧小浮窗翻页；翻译后左下角可打开仅含「对照」的底部抽屉。横屏窗口保持原三栏布局。*
+*Portrait reading mode: Maximize the window on a portrait monitor to enter automatically. The top bar stays visible, the canvas uses the full width, the bottom-right page number opens a compact right-edge page wheel, and after translation the bottom-left button opens a comparison-only bottom sheet. Landscape windows keep the original three-pane layout.*
+
 ---
 
 ## 功能 / Features
