@@ -44,21 +44,33 @@ class ContextEngine:
         if not rows:
             return None
 
-        lines = ["【前情提要】"]
-        total_chars = 0
+        entries = []
         for row in rows:
             plot = (row.get("plot") or "").strip()
             if not plot:
                 continue
-            page_label = row.get("page_index", "?")
-            line = f"第{page_label}页：{plot}"
+            page_index = row.get("page_index")
+            # page_index 为 0-based，展示给模型时换算成 1-based 页码
+            page_label = page_index + 1 if isinstance(page_index, int) else "?"
+            entries.append(f"第{page_label}页：{plot}")
+
+        # rows 按页码升序返回；超预算时应优先保留离当前页最近的剧情，
+        # 省略更早的，而不是保留最早几页、丢掉紧邻当前页的内容。
+        kept = []
+        total_chars = 0
+        omitted = False
+        for line in reversed(entries):
             if total_chars + len(line) > max_chars:
-                lines.append("（更早的剧情已省略）")
+                omitted = True
                 break
-            lines.append(line)
+            kept.append(line)
             total_chars += len(line)
 
-        if len(lines) == 1:  # 只有标题，无实质内容
+        if not kept:  # 无实质内容（或最近一页本身已超预算）
             return None
 
+        lines = ["【前情提要】"]
+        if omitted:
+            lines.append("（更早的剧情已省略）")
+        lines.extend(reversed(kept))
         return "\n".join(lines)
